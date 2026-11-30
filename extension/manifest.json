@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "RepoDesk Bridge",
+  "version": "1.0.0",
+  "description": "\u041b\u043e\u043a\u0430\u043b\u044c\u043d\u044b\u0439 \u043c\u043e\u0441\u0442 \u043a \u043f\u0430\u043f\u043a\u0435: \u0444\u0430\u0439\u043b\u044b \u0438 \u0431\u0435\u043b\u044b\u0439 \u0441\u043f\u0438\u0441\u043e\u043a \u043a\u043e\u043c\u0430\u043d\u0434.",
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "RepoDesk"
+  },
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:8765/*"
+  ]
+}

@@ -1,0 +1,51 @@
+# === Секреты (НИКОГДА не коммитить) ===
+.env
+*.env
+!*.env.example
+bridge/.env
+
+# === Python ===
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.venv/
+venv/
+env/
+ENV/
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# === Сборка PyInstaller ===
+build/
+dist/
+*.manifest
+*.spec.bak
+
+# === RepoDesk внутренние данные ===
+.repodesk/
+bridge.log
+*.log
+
+# === IDE ===
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# === OS ===
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# === Node (если пригодится) ===
+node_modules/
+
+# === Тесты временные ===
+_coverage/
+htmlcov/
+.coverage

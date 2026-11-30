@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="ru" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RepoDesk AI</title>
+
+  <!-- Monaco (локально) -->
+  <link rel="stylesheet" data-name="vs/editor/editor.main" href="vendor/monaco/min/vs/editor/editor.main.min.css">
+  <!-- highlight.js theme (локально) -->
+  <link rel="stylesheet" id="hljs-theme" href="vendor/hljs/atom-one-dark.min.css">
+  <!-- xterm.js (локально) -->
+  <link rel="stylesheet" href="vendor/xterm/xterm.min.css">
+
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+  <!-- ===== Titlebar ===== -->
+  <div class="titlebar">
+    <div class="brand">
+      <div class="logo">R</div>
+      <span>RepoDesk</span>
+    </div>
+    <div class="spacer"></div>
+    <button class="win-btn" id="tb-theme" title="Сменить тему" aria-label="Тема">◐</button>
+    <button class="win-btn close" id="tb-close" title="Закрыть" aria-label="Закрыть">✕</button>
+  </div>
+
+  <!-- ===== Основной макет ===== -->
+  <div class="app">
+
+    <!-- Левая панель: проводник -->
+    <aside class="panel sidebar" id="sidebar-panel">
+      <div class="sidebar-header">
+        <button class="icon-btn" id="btn-collapse-sidebar" title="Свернуть">◂</button>
+        <span class="sidebar-title">Проводник</span>
+        <span class="spacer"></span>
+        <button class="icon-btn accent" id="btn-open-folder" title="Открыть папку">📂</button>
+        <button class="icon-btn" id="btn-refresh" title="Обновить">↻</button>
+      </div>
+      <div class="file-tree" id="file-tree">
+        <div style="padding:15px;color:var(--text-muted);font-size:12px;text-align:center;">Загрузка…</div>
+      </div>
+    </aside>
+
+    <!-- Центр: редактор + терминал -->
+    <main class="panel editor-area">
+      <div class="editor-header">
+        <span class="filename" id="current-file">Нет открытого файла</span>
+        <span class="spacer"></span>
+        <span id="autosave-status" title="Автосохранение" style="font-size:11px;color:var(--text-muted);">автосохранение: вкл</span>
+        <label class="btn-ghost" style="display:inline-flex;align-items:center;gap:5px;font-size:12px;padding:4px 8px;border-radius:6px;cursor:pointer;">
+          <input type="checkbox" id="autosave" checked style="accent-color:var(--sber-green);"> Авто
+        </label>
+        <button class="btn btn-secondary" id="btn-commit" style="padding:5px 10px;">Commit</button>
+        <button class="btn btn-primary" id="btn-save" style="padding:5px 12px;">Сохранить</button>
+      </div>
+
+      <details class="git-panel" id="context-panel">
+        <summary>📥 Контекст для GigaChat (<span id="context-count">0</span> файлов)
+          <button class="btn btn-ghost" id="btn-context-clear" style="padding:2px 8px;font-size:11px;">Очистить</button>
+          <button class="btn btn-secondary" id="btn-context-load" style="padding:2px 8px;font-size:11px;">Загрузить в чат</button>
+        </summary>
+        <div style="font-size:11px;color:var(--text-muted);padding:6px 0;">Отметь файлы в проводнике, чтобы GigaChat получил их через read_many.</div>
+        <div id="context-list" style="max-height:150px;overflow:auto;font-size:12px;"></div>
+      </details>
+
+      <div id="monaco-container"></div>
+
+      <details class="git-panel" id="git-panel">
+        <summary>Изменения Git
+          <button class="btn btn-ghost" id="btn-diff" style="padding:2px 8px;font-size:11px;">Обновить</button>
+        </summary>
+        <pre id="git-diff">Пока не запрошены.</pre>
+      </details>
+
+      <div class="terminal-panel" id="terminal-panel">
+        <div class="terminal-header">
+          <span>Терминал</span>
+          <span class="spacer"></span>
+          <button class="btn btn-ghost" id="btn-clear-term" style="padding:1px 8px;font-size:11px;">Очистить</button>
+        </div>
+        <div id="xterm-container"></div>
+      </div>
+    </main>
+
+    <!-- Правая панель: чат -->
+    <aside class="panel chat-panel" id="chat-panel">
+      <div class="chat-header">
+        <button class="icon-btn" id="btn-collapse-chat" title="Свернуть">▸</button>
+        <span class="chat-title">🤖 GigaChat</span>
+        <span class="spacer"></span>
+        <button class="btn btn-ghost" id="chat-clear" style="font-size:12px;">Очистить</button>
+      </div>
+
+      <div class="goal-controls">
+        <label style="display:inline-flex;gap:5px;align-items:center;color:var(--text-primary);">
+          <input type="checkbox" id="autonomous-mode" checked style="accent-color:var(--sber-green);"> Автономная цель
+        </label>
+        <div class="row">
+          <label>Запросы <input id="goal-max-calls" type="number" min="1" max="100" value="30"></label>
+          <label>Токены <input id="goal-max-tokens" type="number" min="1000" max="1000000" value="120000"></label>
+          <label>Мин <input id="goal-max-minutes" type="number" min="1" max="120" value="30"></label>
+        </div>
+        <div class="row" style="margin-top:8px;">
+          <button class="btn btn-secondary" id="goal-pause" style="padding:3px 10px;font-size:11.5px;" disabled>Пауза</button>
+          <button class="btn btn-secondary" id="goal-resume" style="padding:3px 10px;font-size:11.5px;" disabled>Продолжить</button>
+          <button class="btn btn-secondary" id="goal-stop" style="padding:3px 10px;font-size:11.5px;" disabled>Стоп</button>
+        </div>
+        <div id="goal-counter"></div>
+        <div id="goal-progress">Задайте общую цель в сообщении ниже.</div>
+      </div>
+
+      <div class="chat-box" id="chat"></div>
+
+      <div class="chat-input-area">
+        <div class="chat-input-wrap">
+          <textarea id="chat-input" placeholder="Напиши задачу… (Ctrl+Enter)" rows="1"></textarea>
+          <button class="btn-send" id="btn-send" title="Отправить">➤</button>
+        </div>
+        <div class="chat-actions">
+          <label><input type="checkbox" id="allow-write" checked> Разрешить правки</label>
+          <span class="spacer"></span>
+          <span id="chat-hint" style="font-size:11px;color:var(--text-muted);"></span>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Статус-бар -->
+  <div class="statusbar" id="status-bar" role="status" aria-live="polite">
+    <span class="conn" id="status-conn"><span class="dot"></span> мост</span>
+    <span id="status-text">Готово</span>
+    <span class="spacer"></span>
+    <span id="status-git" style="opacity:.85;"></span>
+  </div>
+
+  <!-- Библиотеки (локально) -->
+  <!-- 1. highlight.js — не содержит define, безопасен -->
+  <script src="vendor/hljs/highlight.min.js"></script>
+
+  <!-- 2. marked + xterm. Грузим обычными тегами строго ДО Monaco loader.
+       На этот момент define ещё не существует, поэтому UMD-обёртки уйдут
+       в глобальную ветку (window.marked, window.Terminal, window.FitAddon). -->
+  <script src="vendor/marked/marked.min.js"></script>
+  <script src="vendor/xterm/xterm.min.js"></script>
+  <script src="vendor/xterm/xterm-addon-fit.min.js"></script>
+
+  <!-- 3. Monaco loader — после всех обычных библиотек -->
+  <script src="vendor/monaco/min/vs/loader.min.js"></script>
+
+  <!-- 4. Наш код -->
+  <script src="popup.js"></script>
+</body>
+</html>

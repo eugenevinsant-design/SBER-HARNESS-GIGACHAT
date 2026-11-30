@@ -1,0 +1,1 @@
+Couldn't find the requested file /min/vs/base/worker/simpleWorker.nls.js in monaco-editor.
