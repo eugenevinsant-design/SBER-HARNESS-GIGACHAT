@@ -6,10 +6,14 @@ const path = require('node:path');
 const nodes = new Map();
 function element(id = '') {
   return { id, value: '', checked: false, disabled: false, textContent: '', innerHTML: '',
-    children: [], style: {}, classList: { add() {}, remove() {} },
-    appendChild(child) { this.children.push(child); }, addEventListener() {} };
+    children: [], style: {}, classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    appendChild(child) { this.children.push(child); }, addEventListener() {},
+    querySelector() { return null; }, querySelectorAll() { return []; },
+    remove() {}, focus() {} };
 }
 const document = {
+  documentElement: { dataset: {} },
+  body: { dataset: {} },
   getElementById(id) { if (!nodes.has(id)) nodes.set(id, element(id)); return nodes.get(id); },
   createElement() { return element(); }, querySelectorAll() { return []; }
 };
@@ -18,8 +22,21 @@ let responder = () => ({ ok: true, goal: { status: 'idle' }, files: [] });
 const amd = (deps, callback) => {};
 amd.config = () => {};
 const domReadyHandlers = [];
-const context = vm.createContext({ document, require: amd, console, setTimeout: () => {},
-  setInterval: () => {},
+// В браузере marked и hljs подключаются <script> до popup.js. В VM-контексте
+// их нет, поэтому даём минимальные заглушки с нужным API.
+const marked = {
+  setOptions() {},
+  parse(text) { return String(text ?? ''); },
+};
+const hljs = { getLanguage() { return null; }, highlight() { return { value: '' }; },
+  highlightAuto(code) { return { value: code }; } };
+const context = vm.createContext({ document, require: amd, console, marked, hljs,
+  TextEncoder, TextDecoder,
+  // setTimeout должен реально вызывать колбэк: syncConfigFromHost ждёт его
+  // 3 секунды как fallback. setInterval — заглушка, тесту он не нужен.
+  setTimeout: (fn, ms) => setTimeout(fn, Math.min(ms || 0, 50)),
+  clearTimeout,
+  setInterval: () => 0,
   window: { addEventListener(event, handler) {
     if (event === 'DOMContentLoaded') domReadyHandlers.push(handler);
   } },
@@ -138,6 +155,18 @@ const run = code => vm.runInContext(code, context);
   assert.equal(run('selectedFiles.size'), 0, 'selectedFiles must be cleared on set_dir');
   assert.equal(run('lastSavedSnapshot'), null, 'lastSavedSnapshot must be cleared on set_dir');
   assert.equal(run('currentFile'), null, 'currentFile must be cleared on set_dir');
+
+  // --- Переключение вида IDE ↔ Чат: body[data-view], кнопка и Ctrl+`.
+  run("applyView('chat')");
+  assert.equal(document.body.dataset.view, 'chat', 'applyView(chat) must set body.dataset.view');
+  assert.equal(document.getElementById('tb-view').textContent, '⤢ IDE', 'button label flips in chat view');
+  run("applyView('ide')");
+  assert.equal(document.body.dataset.view, 'ide', 'applyView(ide) must set body.dataset.view');
+  assert.equal(document.getElementById('tb-view').textContent, '⤢ Чат', 'button label flips in ide view');
+  // onclick переключает вид туда-обратно.
+  document.getElementById('tb-view').onclick && document.getElementById('tb-view').onclick();
+  assert.equal(document.body.dataset.view, 'chat', 'onclick must toggle view');
+  run("applyView('ide')");
 
   console.log('UI smoke checks passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

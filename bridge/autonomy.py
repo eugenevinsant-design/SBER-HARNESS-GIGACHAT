@@ -18,6 +18,16 @@ GOAL_TOOLS = [
             'summary': {'type': 'string'}
         }, 'required': ['tasks', 'summary']}}},
     {'type': 'function', 'function': {
+        'name': 'ask_project',
+        'description': 'Задать 3–7 уточняющих вопросов о проекте одним сообщением. Использовать перед стартом или при неясности требований (стек, версии, целевая платформа, конвенции). Не использовать для того, что можно узнать из repo_map/read_many.',
+        'parameters': {'type': 'object', 'properties': {
+            'questions': {'type': 'array', 'items': {'type': 'object', 'properties': {
+                'text': {'type': 'string'},
+                'options': {'type': 'array', 'items': {'type': 'string'}},
+                'why': {'type': 'string'}
+            }, 'required': ['text']}, 'description': '1–7 вопросов'}
+        }, 'required': ['questions']}}},
+    {'type': 'function', 'function': {
         'name': 'goal_complete',
         'description': 'Завершить цель, когда требования выполнены и результат проверен. Указать выполненные проверки, изменённые файлы и ограничения.',
         'parameters': {'type': 'object', 'properties': {
@@ -31,7 +41,13 @@ GOAL_TOOLS = [
 GOAL_PROMPT = """
 АВТОНОМНАЯ ЗАДАЧА. Следуй глобальной цели пользователя и ее ограничениям.
 Сначала исследуй проект через repo_map (и scan при необходимости), составь план через plan_update.
+Если перед стартом неясны ключевые требования проекта (стек, версии, целевая
+платформа, существующие конвенции, ограничения) — задай 3–7 уточняющих
+вопросов ОДНИМ сообщением и дождись ответа. Это единственный случай,
+когда автономная работа может остановиться без goal_complete.
 Затем выполняй его самостоятельно, проверяй результат доступными тестами/сборкой, исправляй ошибки.
+Работай ПАКЕТНО: один repo_map → один read_many (до 40 файлов) → один write_many (до 60 файлов).
+Не делай десятки мелких read/write вместо одного пакетного вызова.
 Обновляй plan_update после значимого этапа: сохраняй решения, измененные файлы,
 результаты проверок и следующий шаг в summary. Это твоя долговременная память.
 При неудачных правках можешь использовать checkpoint_list и checkpoint_restore для отката.
@@ -40,7 +56,8 @@ GOAL_PROMPT = """
 Когда требования выполнены, вызови goal_complete с конкретными проверками и списком файлов —
 система автоматически сформирует итоговый Markdown-отчёт о проделанной работе.
 Не заявляй об успешных проверках, которые не запускал. При недоступных ресурсах
-или неясности не делай опасных предположений: изложи блокер и сохрани план.
+или неясности не делай опасных предположений: задай уточняющий вопрос,
+а если ответа нет — изложи блокер и сохрани план.
 Не читай .env, ключи и внутреннюю папку .repodesk. Береги бюджет: repo_map, search,
 короткие диапазоны read, точечные edit. Не запускай фоновых агентов/серверов.
 Не делай push, публикацию, удаление данных или изменение внешних систем,
@@ -157,6 +174,22 @@ class GoalManager:
                 raise ValueError('Нет незавершенной цели')
             if not params.get('allow_write'):
                 raise ValueError('Включите разрешение правок и команд')
+            answers = params.get('answers')
+            if answers is not None:
+                if not isinstance(answers, list) or not answers or not all(isinstance(a, str) for a in answers):
+                    raise ValueError('answers должен быть непустым списком строк')
+                qs = self.state.get('pending_questions') or []
+                joined = []
+                for i, a in enumerate(answers):
+                    q = qs[i]['text'] if i < len(qs) else f'Вопрос {i + 1}'
+                    joined.append(f'{q}\nОтвет: {a.strip()}')
+                self.state['messages'].append({
+                    'role': 'user',
+                    'content': 'Ответы пользователя на уточняющие вопросы:\n\n' + '\n\n'.join(joined)
+                })
+                self.state['pending_questions'] = []
+                if self.state['status'] == 'awaiting_answers':
+                    self.state['status'] = 'paused'
             self.state['limits'] = self.limits(params)
             self._launch()
             return self.snapshot()
@@ -203,7 +236,7 @@ class GoalManager:
         with self.lock:
             self.checkpoint(messages)
             state, limits = self.state, self.state['limits']
-            if self.control or state['status'] in ('completed', 'needs_attention'):
+            if self.control or state['status'] in ('completed', 'needs_attention', 'awaiting_answers'):
                 return False
             if (state['calls'] >= limits['max_calls'] or state['tokens'] >= limits['max_tokens']
                     or self.elapsed() >= limits['max_minutes'] * 60):
@@ -248,8 +281,22 @@ class GoalManager:
             self.state['phase'] = reason
             self._save()
 
+    def ask(self, questions):
+        """Сохранить уточняющие вопросы и перевести цель в статус ожидания ответа."""
+        with self.lock:
+            self.state['pending_questions'] = questions
+            self.state['status'] = 'awaiting_answers'
+            self.state['phase'] = f'Ожидание ответов на {len(questions)} вопрос(ов) о проекте'
+            self._save()
+
     def tool(self, name, args):
         with self.lock:
+            if name == 'ask_project':
+                qs = args.get('questions')
+                if not isinstance(qs, list) or not 1 <= len(qs) <= 7:
+                    raise ValueError('Нужно 1–7 вопросов в questions')
+                self.ask(qs)
+                return {'ok': True, 'asked': len(qs), 'questions': qs}
             if name == 'plan_update':
                 tasks, summary = args.get('tasks'), args.get('summary')
                 if (not isinstance(tasks, list) or not 1 <= len(tasks) <= 30

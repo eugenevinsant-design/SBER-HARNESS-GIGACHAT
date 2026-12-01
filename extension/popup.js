@@ -49,6 +49,9 @@ let chatBusy = false;
 let selectedFiles = new Set();         // файлы, отмеченные для контекста
 let autosaveTimer = null;              // debounce-таймер автосохранения
 let autosaveInFlight = false;
+// Поколение папки: увеличивается при set_dir. autosaveTick сверяет его
+// до и после каждого запроса, чтобы не записать старую модель в новую папку.
+let folderGeneration = 0;
 
 // Мультимодельность: одна Monaco-модель на открытый файл.
 // knownModels: path -> { model, savedContent } — savedContent фиксирует последнее
@@ -64,6 +67,18 @@ function status(text) {
 function setConnection(online) {
   const el = document.getElementById('status-conn');
   if (el) el.classList.toggle('offline', !online);
+}
+
+function applyView(view) {
+  const v = view === 'chat' ? 'chat' : 'ide';
+  document.body.dataset.view = v;
+  const btn = document.getElementById('tb-view');
+  if (btn) btn.textContent = v === 'chat' ? '⤢ IDE' : '⤢ Чат';
+  try { localStorage.setItem('repodesk-view', v); } catch (_) {}
+  if (typeof monaco !== 'undefined' && editor && editor.layout) {
+    // Перерисовать Monaco после смены сетки.
+    setTimeout(() => { try { editor.layout(); } catch (_) {} }, 180);
+  }
 }
 
 function applyTheme(theme) {
@@ -91,8 +106,163 @@ function goalParams() {
   };
 }
 
+function renderQuestions(goal) {
+  const panel = document.getElementById('questions-panel');
+  if (!panel) return;
+  const qs = goal.pending_questions || [];
+  if (goal.status !== 'awaiting_answers' || !qs.length) {
+    panel.style.display = 'none';
+    panel.innerHTML = '';
+    return;
+  }
+  panel.style.display = 'block';
+  panel.innerHTML = '';
+  const title = document.createElement('div');
+  title.style.cssText = 'font-weight:600;margin-bottom:8px;font-size:12.5px;';
+  title.textContent = `GigaChat уточняет (${qs.length}):`;
+  panel.appendChild(title);
+  const inputs = [];
+  qs.forEach((q, i) => {
+    const row = document.createElement('div');
+    row.style.cssText = 'margin-bottom:8px;font-size:12px;';
+    const label = document.createElement('div');
+    label.textContent = `${i + 1}. ${q.text}`;
+    if (q.why) {
+      const why = document.createElement('div');
+      why.style.cssText = 'font-size:11px;color:var(--text-muted);margin-left:14px;';
+      why.textContent = `(${q.why})`;
+      label.appendChild(why);
+    }
+    row.appendChild(label);
+    if (Array.isArray(q.options) && q.options.length) {
+      const sel = document.createElement('select');
+      sel.style.cssText = 'width:100%;margin-top:4px;background:var(--bg-secondary);color:var(--text-primary);border:1px solid var(--border);border-radius:4px;padding:3px;';
+      const empty = document.createElement('option');
+      empty.value = ''; empty.textContent = '— выберите или впишите ниже —';
+      sel.appendChild(empty);
+      q.options.forEach(opt => {
+        const o = document.createElement('option'); o.value = opt; o.textContent = opt;
+        sel.appendChild(o);
+      });
+      row.appendChild(sel);
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.placeholder = 'или свой вариант…';
+      inp.style.cssText = 'width:100%;margin-top:4px;background:var(--bg-secondary);color:var(--text-primary);border:1px solid var(--border);border-radius:4px;padding:3px;font-size:12px;';
+      sel.onchange = () => { if (sel.value) inp.value = sel.value; };
+      row.appendChild(inp);
+      inputs.push(() => (inp.value || sel.value || '').trim());
+    } else {
+      const inp = document.createElement('input');
+      inp.type = 'text';
+      inp.placeholder = 'Ответ…';
+      inp.style.cssText = 'width:100%;margin-top:4px;background:var(--bg-secondary);color:var(--text-primary);border:1px solid var(--border);border-radius:4px;padding:3px;font-size:12px;';
+      row.appendChild(inp);
+      inputs.push(() => inp.value.trim());
+    }
+    panel.appendChild(row);
+  });
+  const submit = document.createElement('button');
+  submit.className = 'btn btn-primary';
+  submit.style.cssText = 'padding:4px 12px;font-size:12px;';
+  submit.textContent = 'Отправить ответы';
+  submit.onclick = async () => {
+    const answers = inputs.map(f => f()).filter(a => a);
+    if (!answers.length) { status('Введите хотя бы один ответ'); return; }
+    submit.disabled = true;
+    try {
+      const j = await call('goal_resume', { ...goalParams(), answers });
+      if (!j.ok) throw new Error(j.err);
+      renderGoal(j.goal);
+    } catch (e) {
+      status('Ошибка ответа: ' + e.message);
+      submit.disabled = false;
+    }
+  };
+  panel.appendChild(submit);
+}
+
+async function renderInstallPanel() {
+  const panel = document.getElementById('install-panel');
+  if (!panel) return;
+  let items = [];
+  try {
+    const j = await call('install_list');
+    if (j.ok) items = j.items || [];
+  } catch (_) { return; }
+  const active = items.filter(x => x.status === 'pending' || x.status === 'running');
+  if (!active.length) {
+    panel.style.display = 'none';
+    panel.innerHTML = '';
+    if (installPollTimer) { clearTimeout(installPollTimer); installPollTimer = null; }
+    return;
+  }
+  panel.style.display = 'block';
+  panel.innerHTML = '';
+  const title = document.createElement('div');
+  title.style.cssText = 'font-weight:600;margin-bottom:8px;font-size:12.5px;';
+  title.textContent = `Запросы на установку (${active.length}):`;
+  panel.appendChild(title);
+  active.forEach(req => {
+    const row = document.createElement('div');
+    row.style.cssText = 'margin-bottom:8px;padding:6px;border:1px solid var(--border);border-radius:6px;font-size:12px;';
+    const line1 = document.createElement('div');
+    const statusTag = req.status === 'running' ? ' <span style="color:#dcdcaa;">⏳ установка…</span>' : '';
+    line1.innerHTML = `<b>#${req.id}</b> ${req.ecosystem} install <code>${(req.packages || []).join(' ')}</code>${statusTag}`;
+    row.appendChild(line1);
+    if (req.reason) {
+      const why = document.createElement('div');
+      why.style.cssText = 'color:var(--text-muted);font-size:11px;margin-top:2px;';
+      why.textContent = req.reason;
+      row.appendChild(why);
+    }
+    const btns = document.createElement('div');
+    btns.style.cssText = 'display:flex;gap:6px;margin-top:6px;';
+    const ok = document.createElement('button');
+    ok.className = 'btn btn-primary';
+    ok.style.cssText = 'padding:3px 10px;font-size:11.5px;';
+    ok.textContent = req.status === 'running' ? 'Идёт установка…' : 'Подтвердить установку';
+    ok.disabled = req.status === 'running';
+    ok.onclick = async () => {
+      ok.disabled = true;
+      try {
+        const r = await call('install_approve', { request_id: req.id });
+        if (!r.ok) throw new Error(r.err || 'ошибка установки');
+        status('Установка #' + req.id + ' запущена в фоне');
+      } catch (e) {
+        status('Ошибка установки: ' + e.message);
+      }
+      scheduleInstallPoll();
+    };
+    if (req.status === 'pending') btns.appendChild(ok);
+    const no = document.createElement('button');
+    no.className = 'btn btn-secondary';
+    no.style.cssText = 'padding:3px 10px;font-size:11.5px;';
+    no.textContent = 'Отклонить';
+    no.disabled = req.status === 'running';
+    no.onclick = async () => {
+      no.disabled = true;
+      try { await call('install_reject', { request_id: req.id, reason: 'отклонено пользователем' }); }
+      catch (_) {}
+      renderInstallPanel();
+    };
+    btns.appendChild(no);
+    row.appendChild(btns);
+    panel.appendChild(row);
+  });
+  if (items.some(x => x.status === 'running')) scheduleInstallPoll();
+}
+
+let installPollTimer = null;
+function scheduleInstallPoll() {
+  if (installPollTimer) clearTimeout(installPollTimer);
+  installPollTimer = setTimeout(() => { installPollTimer = null; renderInstallPanel(); }, 2000);
+}
+
 function renderGoal(goal) {
   goalState = goal;
+  renderQuestions(goal);
+  renderInstallPanel();
   const busy = ['running', 'pausing', 'stopping'].includes(goal.status);
   document.getElementById('goal-pause').disabled = goal.status !== 'running';
   document.getElementById('goal-stop').disabled = !busy || goal.status === 'stopping';
@@ -226,6 +396,7 @@ async function loadFileTree() {
     j.files.forEach(f => {
       const div = document.createElement('div');
       div.className = 'file-item' + (selectedFiles.has(f) ? ' selected' : '');
+      div.dataset.path = f;
 
       const cb = document.createElement('input');
       cb.type = 'checkbox';
@@ -318,8 +489,7 @@ function activateFile(path) {
   currentFile = path;
   document.getElementById('current-file').textContent = path;
   document.querySelectorAll('.file-item').forEach(el => el.classList.remove('active'));
-  Array.from(document.querySelectorAll('.file-item'))
-    .find(el => el.textContent && el.textContent.includes(path))?.classList.add('active');
+  document.querySelector(`.file-item[data-path="${CSS.escape(path)}"]`)?.classList.add('active');
 }
 
 // Защита от гонки: если пользователь быстро переключил файлы, ответы
@@ -408,13 +578,18 @@ async function autosaveTick() {
   if (dirty.length === 0) return;
 
   autosaveInFlight = true;
+  const generationAtStart = folderGeneration;
   const badge = document.getElementById('autosave-status');
   if (badge) { badge.textContent = `автосохранение: пишу ${dirty.length}…`; badge.style.color = '#dcdcaa'; }
   let failed = 0;
   try {
     for (const d of dirty) {
+      // Папка сменилась, пока шла запись — прекращаем, иначе запишем
+      // содержимое старой папки в новую по относительным путям.
+      if (generationAtStart !== folderGeneration) break;
       try {
         const j = await call("write", { path: d.path, data: enc(d.content) });
+        if (generationAtStart !== folderGeneration) break;
         if (!j.ok) throw new Error(j.err);
         d.entry.savedContent = d.content;
         if (d.path === currentFile) lastSavedSnapshot = { path: d.path, content: d.content };
@@ -570,6 +745,7 @@ async function streamChat(msg, allow) {
       meta.className = 'meta';
       meta.textContent = nowTime();
       currentBubble.parentElement?.appendChild(meta);
+      attachContinueButton(currentBubble.parentElement);
     }
     currentBubble = null;
     accumulated = '';
@@ -590,11 +766,12 @@ async function streamChat(msg, allow) {
     box.scrollTop = box.scrollHeight;
   };
 
+  const autoContinue = !!document.getElementById('auto-continue')?.checked;
   const resp = await fetch(`${BRIDGE}/chat_stream`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ tok: TOK, method: 'chat_stream',
-      params: { msg, allow_write: allow, allow_exec: allow } }),
+      params: { msg, allow_write: allow, allow_exec: allow, auto_continue: autoContinue } }),
   });
   if (!resp.ok || !resp.body) throw new Error('мост: ' + resp.status);
 
@@ -641,15 +818,19 @@ async function streamChat(msg, allow) {
 
 async function sendChat() {
   const input = document.getElementById("chat-input");
-  const msg = input.value.trim();
-  if (!msg) return;
+  const typed = input.value.trim();
+  if (!typed) return;
 
-  // Если в контексте выбраны файлы, но пользователь не вставил явный список — добавим
-  if (selectedFiles.size > 0 && !/read_many/i.test(msg)) {
+  // Формируем один outbound-текст: то, что покажем в чате, и то, что уйдёт
+  // в мост, должно совпадать. Префикс добавляем только если пользователь сам
+  // не вставил read_many, и не мутируем input (иначе повторная отправка
+  // добавит префикс ещё раз).
+  let msg = typed;
+  if (selectedFiles.size > 0 && !/read_many/i.test(typed)) {
     const list = Array.from(selectedFiles).sort().join(', ');
-    input.value = `Сначала прочитай файлы через read_many: [${list}]. ` + msg;
+    msg = `Сначала прочитай файлы через read_many: [${list}]. ` + typed;
   }
-  
+
   const allow = document.getElementById("allow-write").checked;
   if (document.getElementById('autonomous-mode').checked) {
     // Сразу помечаем цель как запускающуюся, чтобы автосохранение не сработало
@@ -683,6 +864,105 @@ async function sendChat() {
   } catch (e) {
     addChat("error", e.message || "ошибка связи с мостом");
   } finally { chatBusy = false; document.getElementById('btn-send').disabled = false; status('Готово'); }
+}
+
+async function continueChat() {
+  if (chatBusy) return;
+  const allow = document.getElementById("allow-write").checked;
+  const autoContinue = !!document.getElementById('auto-continue')?.checked;
+  chatBusy = true;
+  document.getElementById('btn-send').disabled = true;
+  status('Продолжаю…');
+  try {
+    // Используем тот же потоковый разбор, что и в streamChat, но эндпоинт другой.
+    const resp = await fetch(`${BRIDGE}/chat_continue`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tok: TOK, method: 'chat_continue',
+        params: { allow_write: allow, allow_exec: allow, auto_continue: autoContinue } }),
+    });
+    if (!resp.ok || !resp.body) throw new Error('мост: ' + resp.status);
+    const box = document.getElementById('chat');
+    let currentBubble = null;
+    let accumulated = '';
+    let rafPending = false;
+    const startSegment = () => {
+      const wrapper = document.createElement('div');
+      wrapper.className = 'msg assistant';
+      const bubble = document.createElement('div');
+      bubble.className = 'bubble';
+      wrapper.appendChild(bubble);
+      box.appendChild(wrapper);
+      currentBubble = bubble;
+      accumulated = '';
+      box.scrollTop = box.scrollHeight;
+    };
+    const renderCurrent = () => {
+      if (!currentBubble) return;
+      rafPending = false;
+      currentBubble.innerHTML = marked.parse(accumulated || '');
+      attachCopyButtons(currentBubble);
+      box.scrollTop = box.scrollHeight;
+    };
+    const finishSegment = () => {
+      if (!currentBubble) return;
+      if (!accumulated.trim()) { currentBubble.parentElement?.remove(); }
+      else {
+        const meta = document.createElement('div');
+        meta.className = 'meta';
+        meta.textContent = nowTime();
+        currentBubble.parentElement?.appendChild(meta);
+        attachContinueButton(currentBubble.parentElement);
+      }
+      currentBubble = null;
+      accumulated = '';
+    };
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let errorMessage = null;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const parts = buffer.split('\n\n');
+      buffer = parts.pop();
+      for (const part of parts) {
+        const line = part.split('\n').find(l => l.startsWith('data:'));
+        if (!line) continue;
+        let ev; try { ev = JSON.parse(line.slice(5).trim()); } catch (_) { continue; }
+        if (ev.event === 'segment_begin') startSegment();
+        else if (ev.event === 'chunk') {
+          if (!currentBubble) startSegment();
+          accumulated += ev.data;
+          if (!rafPending) { rafPending = true; requestAnimationFrame(renderCurrent); }
+        }
+        else if (ev.event === 'segment_end') { renderCurrent(); finishSegment(); }
+        else if (ev.event === 'done') { /* финальный ответ */ }
+        else if (ev.event === 'error') { errorMessage = ev.data; }
+      }
+    }
+    if (currentBubble) renderCurrent();
+    if (errorMessage) throw new Error(errorMessage);
+    loadFileTree();
+  } catch (e) {
+    addChat('error', e.message || 'ошибка продолжения');
+  } finally {
+    chatBusy = false;
+    document.getElementById('btn-send').disabled = false;
+    status('Готово');
+  }
+}
+
+function attachContinueButton(msgElement) {
+  if (!msgElement || msgElement.querySelector('.continue-btn')) return;
+  const btn = document.createElement('button');
+  btn.className = 'continue-btn';
+  btn.textContent = '▶ Продолжай';
+  btn.title = 'Продолжить с того же места, не начиная заново';
+  btn.style.cssText = 'margin-top:6px;padding:3px 10px;font-size:11.5px;background:transparent;border:1px solid var(--border);color:var(--text-primary);border-radius:6px;cursor:pointer;';
+  btn.onclick = () => continueChat();
+  msgElement.appendChild(btn);
 }
 
 async function clearChat() {
@@ -782,6 +1062,21 @@ window.addEventListener("DOMContentLoaded", async () => {
   let savedTheme = 'dark';
   try { savedTheme = localStorage.getItem('repodesk-theme') || 'dark'; } catch (_) {}
   applyTheme(savedTheme);
+
+  // Вид IDE ↔ Чат
+  let savedView = 'ide';
+  try { savedView = localStorage.getItem('repodesk-view') || 'ide'; } catch (_) {}
+  applyView(savedView);
+  document.getElementById('tb-view').onclick = () => {
+    applyView(document.body.dataset.view === 'chat' ? 'ide' : 'chat');
+  };
+  window.addEventListener('keydown', (e) => {
+    if (e.ctrlKey && e.key === '`') {
+      e.preventDefault();
+      applyView(document.body.dataset.view === 'chat' ? 'ide' : 'chat');
+    }
+  });
+
   document.getElementById('tb-theme').onclick = () => {
     applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
   };
@@ -841,6 +1136,16 @@ window.addEventListener("DOMContentLoaded", async () => {
       catch (e) { addChat('error', 'Диалог выбора папки: ' + e.message); return; }
       if (dir === null) { status('Выбор папки отменён'); return; }
       if (dir) {
+        // Ждём завершения текущего автосохранения, иначе оно может писать
+        // старые модели уже после смены папки.
+        let waited = 0;
+        while (autosaveInFlight && waited < 5000) {
+          await new Promise(r => setTimeout(r, 50));
+          waited += 50;
+        }
+        // Увеличиваем поколение ДО set_dir: любой in-flight autosave,
+        // который всё ещё идёт, увидит смену и прервётся.
+        folderGeneration += 1;
         const result = await call("set_dir", { dir });
         if (!result.ok) { addChat('error', result.err); return; }
         // Сбрасываем всё состояние, связанное со старой папкой, — иначе контекст

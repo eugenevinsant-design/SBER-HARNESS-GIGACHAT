@@ -26,7 +26,10 @@ dist/
 *.spec.bak
 
 # === RepoDesk внутренние данные ===
-.repodesk/
+.repodesk/*
+# Skills и recipes — часть проекта: их можно шарить и версионировать.
+!.repodesk/skills/
+!.repodesk/recipes.json
 bridge.log
 *.log
 

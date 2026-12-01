@@ -27,6 +27,9 @@ def reply(*calls, text=''):
 class FakeResponse:
     def __init__(self, data):
         self.data = data
+        # Реальный urllib-ответ всегда отдаёт headers; bridge._llm_post_json
+        # проверяет Content-Type, чтобы отличить JSON от HTML/WAF-страницы.
+        self.headers = {'Content-Type': 'application/json'}
 
     def __enter__(self):
         return self

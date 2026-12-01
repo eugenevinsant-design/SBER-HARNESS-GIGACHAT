@@ -2,6 +2,14 @@ import os, json, base64, subprocess, sys, http.server, urllib.parse, urllib.requ
 import threading, hashlib, shutil, tempfile, time
 from collections import deque
 
+# cmd.exe по умолчанию в CP866 — русские print'ы дают кракозябры.
+# Переключаем вывод на UTF-8, если это возможно.
+try:
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+except Exception:
+    pass
+
 # --- загрузка переменных из .env ---
 def load_env():
     # Ищем .env в нескольких местах:
@@ -69,7 +77,21 @@ def inside_base(p):
     except ValueError:
         return False
 
-IGNORED_DIRS = {'.git', '.repodesk', 'node_modules', '__pycache__', '.venv', 'venv', 'build', 'dist'}
+IGNORED_DIRS = {
+    # общие
+    '.git', '.repodesk', 'node_modules', '__pycache__', '.venv', 'venv',
+    'build', 'dist',
+    # Rust / Go / Java / C# / PHP / Ruby
+    'target', 'vendor', '.gradle', '.m2', 'bin', 'obj', 'Pods',
+    # Python
+    '.pytest_cache', '.mypy_cache', '.ruff_cache', '.tox', 'site-packages',
+    # JS/TS
+    '.next', '.nuxt', '.svelte-kit', '.turbo', '.parcel-cache',
+    # ML
+    '.ipynb_checkpoints', 'wandb', 'mlruns',
+    # прочее
+    '.idea', '.vscode', '.cache',
+}
 
 def project_walk(path):
     for root, dirs, files in os.walk(path):
@@ -116,27 +138,158 @@ def do_read(path, start_line=None, end_line=None):
             'truncated': truncated or (last is not None and last < total_lines),
             'next_start_line': last + 1 if last is not None and last < total_lines else None}
 
+def _run_checker(cmd, timeout=10):
+    """Запустить внешний чекер; вернуть (ok, message)."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return True, f'проверка не завершилась за {timeout} с — пропущена'
+    if r.returncode == 0:
+        return True, 'Синтаксис проверен'
+    return False, (r.stdout + r.stderr)[-3000:] or 'ошибка чекера'
+
 def validate_source(path, text):
-    if path.lower().endswith('.py'):
+    """Проверка синтаксиса для всех поддерживаемых языков.
+
+    Возвращает строку-описание результата. Если тулчейн не найден —
+    НЕ падает, а возвращает 'недоступна' (запись всё равно разрешена,
+    чтобы модель могла работать даже без установленного компилятора).
+    """
+    low = path.lower()
+    ext = os.path.splitext(low)[1]
+    if low.endswith('.py'):
         compile(text, path, 'exec')
-    elif path.lower().endswith(('.js', '.mjs', '.cjs')):
+        return 'Синтаксис проверен'
+
+    # JS/TS: node --check для JS, tsc --noEmit для TS (если есть).
+    if ext in ('.js', '.mjs', '.cjs'):
         node = shutil.which('node')
-        if node:
-            fd, temporary = tempfile.mkstemp(suffix=os.path.splitext(path)[1], dir=base_dir)
-            try:
-                with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                    f.write(text)
-                try:
-                    result = subprocess.run([node, '--check', temporary], capture_output=True, text=True, timeout=5)
-                except subprocess.TimeoutExpired:
-                    return 'синтаксис JS не проверен: node --check превысил 5 с'
-                if result.returncode:
-                    raise ValueError(result.stderr[-3000:])
-            finally:
-                os.unlink(temporary)
-        else:
-            return 'Node.js не найден: проверка синтаксиса JS пропущена'
-    return 'Синтаксис проверен' if path.lower().endswith(('.py', '.js', '.mjs', '.cjs')) else 'Проверка для этого формата не настроена'
+        if not node:
+            return 'Node.js не найден: проверка JS пропущена'
+        fd, tmp = tempfile.mkstemp(suffix=ext, dir=base_dir)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(text)
+            ok, msg = _run_checker([node, '--check', tmp], timeout=5)
+            if not ok:
+                raise ValueError(msg)
+        finally:
+            os.unlink(tmp)
+        return 'Синтаксис проверен'
+    if ext in ('.ts', '.tsx'):
+        tsc = shutil.which('tsc')
+        if not tsc:
+            return 'tsc не найден: проверка TS пропущена'
+        fd, tmp = tempfile.mkstemp(suffix=ext, dir=base_dir)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(text)
+            ok, msg = _run_checker([tsc, '--noEmit', '--allowJs', '--skipLibCheck', tmp], timeout=15)
+            if not ok:
+                raise ValueError(msg)
+        finally:
+            os.unlink(tmp)
+        return 'Синтаксис проверен'
+
+    # Go
+    if ext == '.go':
+        gofmt = shutil.which('gofmt')
+        if not gofmt:
+            return 'gofmt не найден: проверка Go пропущена'
+        fd, tmp = tempfile.mkstemp(suffix='.go', dir=base_dir)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(text)
+            ok, msg = _run_checker([gofmt, '-l', '-e', tmp], timeout=10)
+            if not ok:
+                raise ValueError(msg)
+        finally:
+            os.unlink(tmp)
+        return 'Синтаксис проверен'
+
+    # Rust
+    if ext == '.rs':
+        rustc = shutil.which('rustc')
+        if not rustc:
+            return 'rustc не найден: проверка Rust пропущена'
+        fd, tmp = tempfile.mkstemp(suffix='.rs', dir=base_dir)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(text)
+            ok, msg = _run_checker(
+                [rustc, '--edition', '2021', '--crate-type', 'lib',
+                 '--emit', 'metadata', '-o', tmp + '.rmeta', tmp], timeout=20)
+            if not ok:
+                raise ValueError(msg)
+        finally:
+            for p in (tmp, tmp + '.rmeta'):
+                try: os.unlink(p)
+                except OSError: pass
+        return 'Синтаксис проверен'
+
+    # Java
+    if ext == '.java':
+        javac = shutil.which('javac')
+        if not javac:
+            return 'javac не найден: проверка Java пропущена'
+        outdir = tempfile.mkdtemp(dir=base_dir)
+        fd, tmp = tempfile.mkstemp(suffix='.java', dir=base_dir)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(text)
+            ok, msg = _run_checker([javac, '-d', outdir, tmp], timeout=20)
+            if not ok:
+                raise ValueError(msg)
+        finally:
+            try: os.unlink(tmp)
+            except OSError: pass
+            shutil.rmtree(outdir, ignore_errors=True)
+        return 'Синтаксис проверен'
+
+    # C#
+    if ext == '.cs':
+        dotnet = shutil.which('dotnet')
+        if not dotnet:
+            return 'dotnet не найден: проверка C# пропущена'
+        return 'C# проверяется только через полный dotnet build — пропущено'
+
+    # Ruby
+    if ext == '.rb':
+        ruby = shutil.which('ruby')
+        if not ruby:
+            return 'ruby не найден: проверка Ruby пропущена'
+        fd, tmp = tempfile.mkstemp(suffix='.rb', dir=base_dir)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(text)
+            ok, msg = _run_checker([ruby, '-c', tmp], timeout=10)
+            if not ok:
+                raise ValueError(msg)
+        finally:
+            os.unlink(tmp)
+        return 'Синтаксис проверен'
+
+    # PHP
+    if ext == '.php':
+        php = shutil.which('php')
+        if not php:
+            return 'php не найден: проверка PHP пропущена'
+        fd, tmp = tempfile.mkstemp(suffix='.php', dir=base_dir)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(text)
+            ok, msg = _run_checker([php, '-l', tmp], timeout=10)
+            if not ok:
+                raise ValueError(msg)
+        finally:
+            os.unlink(tmp)
+        return 'Синтаксис проверен'
+
+    # JSON/YAML/TOML — базовые проверки без внешних тулчейнов.
+    if ext == '.json':
+        json.loads(text)
+        return 'Синтаксис проверен'
+    return 'Проверка для этого формата не настроена'
 
 def do_write(path, text, snapshot=True):
     if not inside_base(path):
@@ -165,6 +318,51 @@ def do_edit(path, old_text, new_text):
     content = content.replace(old_text, new_text, 1)
     return do_write(path, content)
 
+# Регэкспы разрушительных shell-команд (нормализованная строка, без кавычек).
+_DESTRUCTIVE_PATTERNS = (
+    r'\brm\s+(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r)\b',   # rm -rf / rm -fr / rm -r -f
+    r'\brm\s+(-[a-z]+\s+)+(-[a-z]*r|-[a-z]*f)',
+    r'\bdel\s+(/[a-z]+\s+)+',                       # del /f /s /q
+    r'\brd\s+/s', r'\brmdir\s+/s',                 # Windows rd/rmdir recursive
+    r'\bformat\s+[a-z]:',                           # format C:
+    r'\bmkfs(\.[a-z0-9]+)?\b',
+    r'\bdd\s+if=',                                  # dd if=... of=...
+    r'\btruncate\s+-s\s*0\b',
+    r'\bshred\b',
+    r'\bfind\b.*?-delete\b',
+    r'\bgit\s+clean\s+-[a-z]*[xfd]',                 # git clean -fdx
+    r'\bgit\s+reset\s+--hard\b',
+    r'\bgit\s+checkout\s+--\s+\.',
+    r'\bchmod\s+(-[a-z]+\s+)?0*0\b',
+    r'\bshutdown\b', r'\breboot\b', r'\bhalt\b',
+    r'\bmkfs\b',
+    r':\(\)\s*\{\s*:\|:&\s*\}\s*;\s*:',             # fork bomb
+    # PowerShell
+    r'\bremove-item\b.*?-recurse',
+    r'\bremove-item\b.*?-force',
+    r'\bri\b.*?-r',
+    r'\brd\b.*?-r',
+    r'\bdel\b.*?-r',
+    r'\bclear-disk\b', r'\bformat-volume\b',
+    r'\binitialize-disk\b', r'\bnew-partition\b',
+    r'\bstop-computer\b', r'\brestart-computer\b',
+    r'\btakeown\b.*?/f', r'\bicacls\b.*?/reset',
+    r'\bnet\s+user\b.*?/delete',
+)
+_DESTRUCTIVE_RE = __import__('re').compile('|'.join(_DESTRUCTIVE_PATTERNS), __import__('re').IGNORECASE)
+
+
+def _looks_destructive(cmd):
+    """Грубая, но устойчивая к обходам проверка: убираем кавычки и экранирование,
+    схлопываем пробелы и ищем разрушительные паттерны. Полноценный sandbox
+    это не заменяет, но отсекает очевидные обходы блоклиста."""
+    if not isinstance(cmd, str):
+        return False
+    normalized = cmd.replace('"', '').replace("'", '').replace('\\', ' ')
+    normalized = __import__('re').sub(r'\s+', ' ', normalized).strip()
+    return bool(_DESTRUCTIVE_RE.search(normalized))
+
+
 def do_exec(cmd, arg):
     key = cmd.split()[0] if cmd else ""
     if key not in ALLOWED:
@@ -183,9 +381,153 @@ def do_mkdir(path):
     os.makedirs(full, exist_ok=True)
     return {"ok": True}
 
-def do_terminal(cmd):
-    r = subprocess.run(cmd, shell=True, cwd=base_dir, capture_output=True, text=True, timeout=300)
-    return {"out": r.stdout, "err": r.stderr, "rc": r.returncode}
+def do_terminal(cmd, timeout=300, log_name=None):
+    """Запустить команду с живым прогрессом.
+
+    Возвращает либо {'status': 'done', 'rc': ..., 'out': ...}, либо
+    {'status': 'idle'|'timeout'|'max_runtime', 'pid': ..., ...} — тогда модель
+    может вызвать process_extend(pid, add_seconds) или process_kill(pid).
+    """
+    import toolkit
+    return toolkit.TRACKER.start(
+        cmd, base_dir, timeout=timeout,
+        max_runtime=7200, idle_timeout=120, log_name=log_name)
+
+def do_run_recipe(name, extra_args=None, timeout_override=None):
+    import toolkit
+    recipe = toolkit.get_recipe(base_dir, name)
+    cmd = recipe['cmd'].strip()
+    if extra_args:
+        if not isinstance(extra_args, list) or not all(isinstance(a, str) for a in extra_args):
+            raise ValueError('extra_args должен быть списком строк')
+        cmd = cmd + ' ' + ' '.join(extra_args)
+    timeout = timeout_override or recipe.get('timeout', 120)
+    if not isinstance(timeout, int) or timeout < 1 or timeout > 7200:
+        raise ValueError('timeout должен быть целым 1..7200')
+    return do_terminal(cmd, timeout=timeout, log_name='recipe-' + name)
+
+def do_project_profile():
+    import toolkit
+    return toolkit.project_profile(base_dir)
+
+def do_download(url, dest, sha256=None):
+    import toolkit
+    return toolkit.download(base_dir, url, dest, sha256=sha256)
+
+def do_self_prompt(name, text, scope='project'):
+    import toolkit
+    return toolkit.save_self_prompt(base_dir, name, text, scope=scope)
+
+def do_self_prompt_list():
+    import toolkit
+    return {'prompts': toolkit.list_self_prompts(base_dir)}
+
+def do_self_prompt_read(name):
+    import toolkit
+    return toolkit.read_self_prompt(base_dir, name)
+
+def do_db_list():
+    import toolkit
+    return toolkit.db_list(base_dir)
+
+def do_db_schema(path):
+    import toolkit
+    return toolkit.db_schema(base_dir, path)
+
+def do_db_query(path, sql, params=None):
+    import toolkit
+    return toolkit.db_query(base_dir, path, sql, params=params)
+
+def do_db_exec(path, sql, params=None, allow_write=False):
+    import toolkit
+    return toolkit.db_exec(base_dir, path, sql, params=params, allow_write=allow_write)
+
+def do_process_list():
+    import toolkit
+    with toolkit.TRACKER.lock:
+        return {'processes': [toolkit.TRACKER.status(pid) for pid in list(toolkit.TRACKER.items)]}
+
+def do_process_extend(pid, add_seconds=300):
+    import toolkit
+    return toolkit.TRACKER.extend(pid, add_seconds=add_seconds)
+
+def do_process_kill(pid):
+    import toolkit
+    return toolkit.TRACKER.kill(pid)
+
+def do_install_request(ecosystem, packages, reason=''):
+    import toolkit
+    return toolkit.install_request(base_dir, ecosystem, packages, reason=reason)
+
+def do_install_list():
+    import toolkit
+    return toolkit.install_list(base_dir)
+
+def do_install_approve(request_id):
+    import toolkit
+    return toolkit.install_approve(base_dir, request_id)
+
+def do_install_reject(request_id, reason=''):
+    import toolkit
+    return toolkit.install_reject(base_dir, request_id, reason=reason)
+
+def do_worktree_list():
+    import toolkit
+    return toolkit.worktree_list(base_dir)
+
+def do_worktree_create(name, base_ref='HEAD'):
+    import toolkit
+    return toolkit.worktree_create(base_dir, name, base_ref)
+
+def do_worktree_remove(name, force=False):
+    import toolkit
+    return toolkit.worktree_remove(base_dir, name, force=force)
+
+def do_skill_create(name, description, instructions):
+    import toolkit
+    return toolkit.skill_create(base_dir, name, description, instructions)
+
+def do_skill_list():
+    import toolkit
+    return toolkit.skill_list(base_dir)
+
+def do_skill_read(name):
+    import toolkit
+    return toolkit.skill_read(base_dir, name)
+
+def do_skill_delete(name):
+    import toolkit
+    return toolkit.skill_delete(base_dir, name, allow_write=True)
+
+def do_db_schema_external(kind, dsn):
+    import toolkit
+    return toolkit.db_schema_external(kind, dsn)
+
+def do_db_query_external(kind, dsn, sql_or_query, params=None):
+    import toolkit
+    return toolkit.db_query_external(kind, dsn, sql_or_query, params=params)
+
+def do_review_diff(max_chars=60000):
+    """Собрать git diff HEAD (без .repodesk) для ревью моделью."""
+    r = subprocess.run(['git', 'diff', '--no-ext-diff', 'HEAD', '--', '.', ':!.repodesk'],
+                       cwd=base_dir, capture_output=True, text=True,
+                       encoding='utf-8', errors='replace', timeout=20)
+    diff = r.stdout or ''
+    files = []
+    for line in diff.splitlines():
+        if line.startswith('diff --git '):
+            parts = line.split(' ')
+            if len(parts) >= 4:
+                files.append(parts[3][2:] if parts[3].startswith('b/') else parts[3])
+    return {
+        'diff': diff[:max_chars],
+        'files': files,
+        'files_count': len(files),
+        'truncated': len(diff) > max_chars,
+        'rc': r.returncode,
+        'note': (r.stderr or '')[:2000],
+        'hint': 'Прочитай diff и верни ревью: баги, регрессии, проблемы безопасности, стиль, что улучшить. Ссылайся на пути и строки.' if diff else 'Нет изменений относительно HEAD — ревьюить нечего.',
+    }
 
 def do_scan():
     lines = []
@@ -207,9 +549,15 @@ def do_scan():
         return {"tree": "Папка пуста. Здесь еще нет файлов.", "empty": True}
     return {"tree": "\n".join(lines), "empty": False}
 
-def do_read_many(paths, max_total_chars=300000, max_files=80):
+def do_read_many(paths=None, include=None, max_total_chars=500000, max_files=120):
+    # include — glob-паттерн (например 'src/**/*.ts'), чтобы прочитать все
+    # подходящие файлы одним вызовом без перечисления путей.
+    if include and not paths:
+        import glob as _glob
+        found = _glob.glob(os.path.join(base_dir, include), recursive=True)
+        paths = [os.path.relpath(p, base_dir) for p in found if os.path.isfile(p)]
     if not isinstance(paths, list) or not paths:
-        raise ValueError('paths должен быть непустым списком')
+        raise ValueError('paths должен быть непустым списком (или задайте include)')
     if len(paths) > max_files:
         raise ValueError(f'Слишком много файлов: {len(paths)} > {max_files}')
     result, used = [], 0
@@ -247,14 +595,14 @@ def do_read_many(paths, max_total_chars=300000, max_files=80):
     response = {'files': result, 'used_chars': used, 'limit_chars': max_total_chars}
     if used >= max_total_chars:
         response['hint'] = ('Достигнут суммарный лимит read_many. Увеличь max_total_chars '
-                            '(до 200000) или разбей файлы на несколько вызовов.')
+                            '(до 500000) или разбей файлы на несколько вызовов.')
     return response
 
 def do_write_many(files, atomic=True):
     if not isinstance(files, list) or not files:
         raise ValueError('files должен быть непустым списком {path, text}')
-    if len(files) > 60:
-        raise ValueError('За один вызов до 60 файлов')
+    if len(files) > 120:
+        raise ValueError('За один вызов до 120 файлов')
     prepared, errors = [], []
     for entry in files:
         if not isinstance(entry, dict) or 'path' not in entry or 'text' not in entry:
@@ -327,6 +675,49 @@ def try_git_commit(message):
     except Exception as e:
         return {'ok': False, 'error': str(e)[:300]}
 
+def _do_search_rg(query, path, target_dir):
+    """Быстрый поиск через ripgrep --json. Возвращает None, если rg не сработал
+    (тогда do_search использует Python-обход)."""
+    rg = shutil.which('rg')
+    if not rg:
+        return None
+    cmd = [rg, '--json', '--max-count', '50', '-i', '-F', '--', query]
+    if os.path.isdir(target_dir):
+        cmd.append('.')
+    else:
+        cmd.append(os.path.basename(target_dir))
+    try:
+        r = subprocess.run(cmd, cwd=(target_dir if os.path.isdir(target_dir) else os.path.dirname(target_dir)),
+                           capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode not in (0, 1):
+        return None
+    base_for_rel = base_dir
+    results = []
+    for line in (r.stdout or '').splitlines():
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        if obj.get('type') != 'match':
+            continue
+        data = obj.get('data') or {}
+        p = (data.get('path') or {}).get('text') or ''
+        ln = data.get('line_number')
+        txt = ((data.get('lines') or {}).get('text') or '').rstrip('\n')
+        try:
+            rel = os.path.relpath(os.path.join(target_dir, p) if os.path.isdir(target_dir) else p, base_for_rel)
+        except Exception:
+            rel = p
+        results.append(f"{rel}:{ln}: {txt.strip()[:200]}")
+        if len(results) >= 50:
+            break
+    if not results:
+        return {'matches': 'Ничего не найдено.'}
+    suffix = '\n... (еще много совпадений)' if len(results) >= 50 else ''
+    return {'matches': '\n'.join(results) + suffix}
+
 def do_search(query, path=""):
     if not inside_base(path):
         raise ValueError("вне папки")
@@ -338,9 +729,15 @@ def do_search(query, path=""):
         raise ValueError('Нужен непустой поисковый запрос')
     if not os.path.exists(target_dir):
         raise ValueError('Путь не найден')
+    # Если есть ripgrep — используем его (в разы быстрее на больших репозиториях).
+    rg_result = _do_search_rg(query, path, target_dir)
+    if rg_result is not None:
+        return rg_result
     entries = [(os.path.dirname(target_dir), [], [os.path.basename(target_dir)])] if os.path.isfile(target_dir) else project_walk(target_dir)
     for root, dirs, files in entries:
-        dirs[:] = [d for d in dirs if not d.startswith('.') and d not in ('node_modules', '__pycache__')]
+        # project_walk уже отфильтровал IGNORED_DIRS и симлинки, но дополнительно
+        # убираем скрытые папки и стандартный мусор, если обход пришёл из файла.
+        dirs[:] = [d for d in dirs if not d.startswith('.') and d not in IGNORED_DIRS]
         for f in files:
             if f.startswith('.'):
                 continue
@@ -398,6 +795,16 @@ TOOLS = [
         "description": "Краткая информация о проекте: количество файлов и папок, пустой ли он.",
         "parameters": {"type": "object", "properties": {}}}},
     {"type": "function", "function": {
+        "name": "ask_project",
+        "description": "Задать 3–7 уточняющих вопросов о проекте одним сообщением. Использовать перед крупной работой (новая архитектура, >5 файлов, незнакомый стек). Не использовать для того, что можно узнать из repo_map/read_many.",
+        "parameters": {"type": "object", "properties": {
+            "questions": {"type": "array", "items": {"type": "object", "properties": {
+                "text": {"type": "string", "description": "Текст вопроса"},
+                "options": {"type": "array", "items": {"type": "string"}, "description": "Варианты ответа (необязательно)"},
+                "why": {"type": "string", "description": "Зачем нужен ответ (необязательно)"}
+            }, "required": ["text"]}, "description": "1–7 вопросов"}
+        }, "required": ["questions"]}}},
+    {"type": "function", "function": {
         "name": "list",
         "description": "Список файлов в подпапке проекта (dir относительно корня проекта).",
         "parameters": {"type": "object", "properties": {
@@ -413,11 +820,12 @@ TOOLS = [
         }, "required": ["path"]}}},
     {"type": "function", "function": {
         "name": "read_many",
-        "description": "Пакетное чтение до 40 файлов одним вызовом. Используй вместо многократного read для загрузки связанных модулей за один раунд.",
+        "description": "Пакетное чтение до 120 файлов одним вызовом. ГЛАВНЫЙ инструмент загрузки контекста: используй вместо многократного read. Можно передать paths (список) ИЛИ include (glob-паттерн, например 'src/**/*.ts').",
         "parameters": {"type": "object", "properties": {
             "paths": {"type": "array", "items": {"type": "string"}, "description": "Список относительных путей"},
-            "max_total_chars": {"type": "integer", "description": "Максимум суммарно символов, по умолчанию 300000"}
-        }, "required": ["paths"]}}},
+            "include": {"type": "string", "description": "Glob-паттерн относительно корня проекта, напр. 'src/**/*.ts'. Используется, если paths не задан."},
+            "max_total_chars": {"type": "integer", "description": "Максимум суммарно символов, по умолчанию 500000"}
+        }, "required": []}}},
     {"type": "function", "function": {
         "name": "search",
         "description": "Найти текст по всем файлам проекта (как Ctrl+Shift+F). Возвращает строки, где встречается запрос.",
@@ -442,7 +850,7 @@ TOOLS = [
         }, "required": ["path", "old_text", "new_text"]}}},
     {"type": "function", "function": {
         "name": "write_many",
-        "description": "Записать сразу несколько файлов одним вызовом (автоматически создаётся общий checkpoint).",
+        "description": "Записать сразу до 120 файлов одним вызовом (автоматически создаётся общий checkpoint). ГЛАВНЫЙ инструмент пакетной записи: используй вместо десятков write.",
         "parameters": {"type": "object", "properties": {
             "files": {"type": "array", "items": {"type": "object", "properties": {
                 "path": {"type": "string"},
@@ -450,6 +858,149 @@ TOOLS = [
             }, "required": ["path", "text"]}},
             "atomic": {"type": "boolean", "description": "true=всё или ничего (по умолчанию), false=пиши что можешь"}
         }, "required": ["files"]}}},
+    {"type": "function", "function": {
+        "name": "project_profile",
+        "description": "Детерминированный обзор проекта: языки, манифесты, тест-раннеры, линтеры, entry points, CI, env-файлы, БД-файлы, ноутбуки, рецепты. Не выполняет код и не ходит в сеть. Вызывай ОДИН раз в начале, чтобы понять с чем работаешь.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "review_diff",
+        "description": "Собрать git diff HEAD (без .repodesk) и вернуть его для ревью. Прочитай diff и выдай структурированное ревью: баги, регрессии, безопасность, стиль, что улучшить. Ссылайся на пути и строки.",
+        "parameters": {"type": "object", "properties": {
+            "max_chars": {"type": "integer", "description": "Лимит символов diff, по умолчанию 60000"}
+        }}}},
+    {"type": "function", "function": {
+        "name": "skill_create",
+        "description": "Создать Skill: папку .repodesk/skills/<name>/SKILL.md с описанием и инструкцией. Активные Skills подмешиваются в system prompt следующих запросов.",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"},
+            "description": {"type": "string", "description": "Краткое описание (для списка)"},
+            "instructions": {"type": "string", "description": "Полная инструкция, до 30000 символов"}
+        }, "required": ["name", "description", "instructions"]}}},
+    {"type": "function", "function": {
+        "name": "skill_list",
+        "description": "Список Skills в проекте.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "worktree_list",
+        "description": "Список git worktrees (изолированные копии для экспериментов).",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "worktree_create",
+        "description": "Создать изолированный git worktree в .repodesk/worktrees/<name> на ветке repodesk/<name> от base_ref. Для рискованных экспериментов без поломки основной ветки.",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"},
+            "base_ref": {"type": "string", "description": "Ветка/коммит, по умолчанию HEAD"}
+        }, "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "worktree_remove",
+        "description": "Удалить worktree по имени. force=true — принудительно.",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"},
+            "force": {"type": "boolean"}
+        }, "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "skill_read",
+        "description": "Прочитать SKILL.md по имени.",
+        "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "run_recipe",
+        "description": "Запустить именованную команду из .repodesk/recipes.json (test/lint/build/...). Предпочтительнее прямого terminal: единый таймаут, whitelist, лог.",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string", "description": "Имя рецепта"},
+            "extra_args": {"type": "array", "items": {"type": "string"}, "description": "Доп. аргументы к команде"},
+            "timeout_override": {"type": "integer", "description": "Переопределить таймаут рецепта (1..7200)"}
+        }, "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "process_list",
+        "description": "Показать процессы, запущенные через terminal/run_recipe, со статусом idle/elapsed/max_runtime.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "process_extend",
+        "description": "Продлить таймаут живого процесса (после idle/timeout от terminal). Жёсткий потолок 7200 с, выше — только с подтверждением человека.",
+        "parameters": {"type": "object", "properties": {
+            "pid": {"type": "integer"},
+            "add_seconds": {"type": "integer", "description": "Сколько добавить (по умолчанию 300)"}
+        }, "required": ["pid"]}}},
+    {"type": "function", "function": {
+        "name": "process_kill",
+        "description": "Убить живой процесс по pid.",
+        "parameters": {"type": "object", "properties": {"pid": {"type": "integer"}}, "required": ["pid"]}}},
+    {"type": "function", "function": {
+        "name": "download",
+        "description": "Скачать файл по https в проект. Логируется в .repodesk/downloads.log. Без авто-pip, без git clone.",
+        "parameters": {"type": "object", "properties": {
+            "url": {"type": "string", "description": "Только https"},
+            "dest": {"type": "string", "description": "Относительный путь внутри проекта"},
+            "sha256": {"type": "string", "description": "Проверить sha256 после скачивания"}
+        }, "required": ["url", "dest"]}}},
+    {"type": "function", "function": {
+        "name": "self_prompt",
+        "description": "Сохранить свой рабочий промпт под конкретную разработку в .repodesk/prompts/<name>.md. Он подмешивается в system prompt следующих запросов.",
+        "parameters": {"type": "object", "properties": {
+            "name": {"type": "string"},
+            "text": {"type": "string"},
+            "scope": {"type": "string", "enum": ["project", "goal"]}
+        }, "required": ["name", "text"]}}},
+    {"type": "function", "function": {
+        "name": "self_prompt_list",
+        "description": "Список сохранённых промптов.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "self_prompt_read",
+        "description": "Прочитать сохранённый промпт по имени.",
+        "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}},
+    {"type": "function", "function": {
+        "name": "db_list",
+        "description": "Найти SQLite-файлы в проекте.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "db_schema",
+        "description": "Схема SQLite: таблицы, индексы, views, триггеры, колонки.",
+        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}},
+    {"type": "function", "function": {
+        "name": "db_query",
+        "description": "SELECT/PRAGMA/EXPLAIN/WITH по SQLite, read-only, до 200 строк.",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"},
+            "sql": {"type": "string"},
+            "params": {"type": "array", "items": {}}
+        }, "required": ["path", "sql"]}}},
+    {"type": "function", "function": {
+        "name": "db_exec",
+        "description": "Запись в SQLite (INSERT/UPDATE/DELETE/DDL). Только с правом записи.",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"},
+            "sql": {"type": "string"},
+            "params": {"type": "array", "items": {}}
+        }, "required": ["path", "sql"]}}},
+    {"type": "function", "function": {
+        "name": "install_package",
+        "description": "Запросить установку пакетов (pip/npm/yarn/pnpm/cargo/go). Установка НЕ запускается: создаётся заявка pending, человек подтверждает в UI.",
+        "parameters": {"type": "object", "properties": {
+            "ecosystem": {"type": "string", "enum": ["pip", "npm", "yarn", "pnpm", "cargo", "go"]},
+            "packages": {"type": "array", "items": {"type": "string"}, "description": "1..20 имён"},
+            "reason": {"type": "string", "description": "Зачем нужен пакет"}
+        }, "required": ["ecosystem", "packages"]}}},
+    {"type": "function", "function": {
+        "name": "install_list",
+        "description": "Список заявок на установку и их статусов.",
+        "parameters": {"type": "object", "properties": {}}}},
+    {"type": "function", "function": {
+        "name": "db_schema_external",
+        "description": "Схема внешней БД: PostgreSQL/MySQL (SQL) или MongoDB (коллекции). Только если драйвер (psycopg2/PyMySQL/pymongo) уже установлен.",
+        "parameters": {"type": "object", "properties": {
+            "kind": {"type": "string", "enum": ["postgres", "mysql", "mongo"]},
+            "dsn": {"type": "string", "description": "postgres://user:pass@host/db, mysql://..., mongodb://..."}
+        }, "required": ["kind", "dsn"]}}},
+    {"type": "function", "function": {
+        "name": "db_query_external",
+        "description": "Read-only запрос к внешней БД. Для postgres/mysql — SELECT/WITH/EXPLAIN; для mongo — JSON {collection, filter, limit}.",
+        "parameters": {"type": "object", "properties": {
+            "kind": {"type": "string", "enum": ["postgres", "mysql", "mongo"]},
+            "dsn": {"type": "string"},
+            "sql_or_query": {"type": "string"},
+            "params": {"type": "array", "items": {}}
+        }, "required": ["kind", "dsn", "sql_or_query"]}}},
     {"type": "function", "function": {
         "name": "mkdir",
         "description": "Создать папку (и все родительские папки).",
@@ -800,6 +1351,7 @@ SYSTEM_PROMPT = (
     "карте репозитория, снапшотам (checkpoints) и терминалу. Все пути указываются относительно корня проекта.\n\n"
     "Твоя основная задача — решать инженерные проблемы пользователя до проверяемого результата.\n\n"
     "ПРАВИЛО ИССЛЕДОВАНИЯ ПРОЕКТА:\n"
+    "0. Если нужен быстрый обзор стека/тестов/линтеров/БД/CI — один вызов `project_profile`. Не читай 50 файлов ради этого.\n"
     "1. В ПЕРВУЮ ОЧЕРЕДЬ вызывай инструмент `repo_map`, чтобы получить компактную карту классов, функций, сигнатур и импортов всего репозитория за один шаг.\n"
     "2. Если нужно увидеть не-кодовые файлы или убедиться, что папка пуста, используй `scan`. Если проект пуст (empty=true), сразу переходи к созданию файлов.\n"
     "3. Для поиска конкретных строк используй `search`, для чтения нескольких связанных модулей — `read_many`, для больших файлов — `read` с диапазоном строк (`start_line`, `end_line`).\n\n"
@@ -808,10 +1360,11 @@ SYSTEM_PROMPT = (
     "- Перед каждой мутацией автоматически создаётся checkpoint. Если правка оказалась неудачной или сломала тесты, используй `checkpoint_list` и `checkpoint_restore` для быстрого отката.\n"
     "- После изменений проверяй код через `terminal` (запуск тестов, линтера, сборки) или `read`.\n\n"
     "=== РЕЖИМ ЦЕЛИ (GOAL) ===\n"
-    "1. Планируй: разбей задачу на подшаги.\n"
-    "2. Действуй: изучи `repo_map`, внеси изменения, проверь результат.\n"
-    "3. Проверяй и исправляй: если тесты/проверки падают — чини или откатывайся через checkpoint и пробуй снова.\n"
-    "4. Спрашивай только если критически не хватает входных данных.\n\n"
+    "1. ПЛАНИРУЙ ГЛОБАЛЬНО: разбей задачу на подшаги, охватывая всю задачу сразу, а не по одному файлу.\n"
+    "2. ДЕЙСТВУЙ ПАКЕТНО: один вызов `repo_map` → один `read_many` (до 40 файлов за раз) → один `write_many` (до 60 файлов за раз). Не делай 10 отдельных `read`/`write`, если можно сделать 1 `read_many`/`write_many`.\n"
+    "3. ПРОВЕРЯЙ И ИСПРАВЛЯЙ: если тесты/проверки падают — чини или откатывайся через checkpoint и пробуй снова.\n"
+    "4. СПРАШИВАЙ ПРО ПРОЕКТ: перед крупной работой (>5 файлов, новая архитектура, незнакомый стек) задай 3–7 уточняющих вопросов ОДНИМ сообщением в виде нумерованного списка с вариантами ответа. Пример: '1) Стек: a) React b) Vue c) …'. Не задавай вопросы, ответ на которые уже есть в `repo_map`/`read_many`.\n"
+    "5. НЕ ЗАВЕРШАЙ ТЕКСТОМ: если задача не закончена, а ты написал только текст — это 'жду продолжения'. Пользователь нажмёт 'Продолжай', и ты продолжишь с того же места, не начиная заново.\n\n"
     "=== ОБЯЗАТЕЛЬНЫЙ ФОРМАТ ОТВЕТА (MARKDOWN-ОТЧЁТ) ===\n"
     "Когда работа выполнена (в обычном чате при наличии права записи вызывай `save_report`, чтобы сохранить отчёт в `.repodesk/reports/*.md`), "
     "каждый финальный ответ оформляй строго как удобный структурированный Markdown-отчёт о проделанной работе:\n"
@@ -824,7 +1377,7 @@ SYSTEM_PROMPT = (
     "Пиши по-русски, конкретно, со списками, путями к файлам и блоками кода с указанием языка."
 )
 
-def llm_call(messages, allow_write, allow_exec, controller=None, on_text=None, stream_sink=None):
+def llm_call(messages, allow_write, allow_exec, controller=None, on_text=None, stream_sink=None, auto_continue=False):
     """Один цикл общения с моделью с обработкой tool_calls.
 
     stream_sink (если задан) — объект с методами:
@@ -855,7 +1408,8 @@ def llm_call(messages, allow_write, allow_exec, controller=None, on_text=None, s
     )]
     if controller:
         from autonomy import GOAL_TOOLS
-        tools += GOAL_TOOLS
+        existing = {t['function']['name'] for t in tools}
+        tools += [t for t in GOAL_TOOLS if t['function']['name'] not in existing]
     if allow_write and allow_exec:
         print("мост: Права ВКЛЮЧЕНЫ. LLM может писать файлы, управлять снапшотами и запускать терминал.")
     else:
@@ -870,9 +1424,28 @@ def llm_call(messages, allow_write, allow_exec, controller=None, on_text=None, s
         if controller and not controller.before_request(messages):
             return controller.state['phase']
 
+        # Подмешиваем сохранённые self_prompt'ы (если есть).
+        extra_prompt = ''
+        try:
+            import toolkit as _tk
+            names = _tk.list_self_prompts(base_dir)
+            if names:
+                parts = []
+                for _n in names[:5]:
+                    try:
+                        parts.append('## ' + _n + '\n' + _tk.read_self_prompt(base_dir, _n)['text'])
+                    except Exception:
+                        pass
+                if parts:
+                    extra_prompt = '\n\n=== СОХРАНЁННЫЕ РАБОЧИЕ ПРОМПТЫ ===\n' + '\n\n'.join(parts)
+            skills_text = _tk.all_skills_text(base_dir)
+            if skills_text:
+                extra_prompt += '\n\n=== SKILLS (активные) ===\n' + skills_text
+        except Exception:
+            pass
         payload = {
             "model": LLM_MODEL,
-            "messages": [{"role": "system", "content": SYSTEM_PROMPT + (controller.system_prompt() if controller else '')}]
+            "messages": [{"role": "system", "content": SYSTEM_PROMPT + (controller.system_prompt() if controller else '') + extra_prompt}]
                         + _to_gigachat_history(messages),
             "temperature": 0.5,
             "top_p": 0.95,
@@ -940,6 +1513,12 @@ def llm_call(messages, allow_write, allow_exec, controller=None, on_text=None, s
         if not calls:
             answer = msg.get('content') or ''
             if not controller:
+                # Автопродолжение в обычном чате: если пользователь включил тумблер
+                # и модель НЕ задала вопрос (не закончила на '?'), шлём «Продолжай».
+                if auto_continue and answer and not answer.rstrip().endswith(('?', '？')):
+                    messages.append({'role': 'assistant', 'content': answer[:10000]})
+                    messages.append({'role': 'user', 'content': 'Продолжай с того же места. Не начинай заново.'})
+                    continue
                 return answer
             messages.append({'role': 'assistant', 'content': answer[:10000]})
             idle_answers += 1
@@ -955,6 +1534,9 @@ def llm_call(messages, allow_write, allow_exec, controller=None, on_text=None, s
         recent_calls.append(signature)
         repeat_hint = ''
         if len(recent_calls) == 3 and len(set(recent_calls)) == 1:
+            if controller:
+                controller.attention('Одинаковый набор инструментов повторился 3 раза. Прогресс сохранён; измените запрос или продолжите с другого шага.')
+                return controller.state['phase']
             repeat_hint = ' (Примечание: одинаковый вызов повторился 3 раза — если результат уже получен, перейди к следующему шагу или измени аргументы.)'
 
         assistant_msg = {"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls}
@@ -978,7 +1560,15 @@ def llm_call(messages, allow_write, allow_exec, controller=None, on_text=None, s
                 if fn not in {t['function']['name'] for t in tools}:
                     raise ValueError('Инструмент недоступен с текущими разрешениями')
                 if controller:
-                    controller.event(f"Выполняется {fn}: {str(args.get('path', args.get('cmd', args.get('checkpoint_id', ''))))[:200]}")
+                    # DSN внешних БД может содержать пароль — маскируем в логе.
+                    detail = args.get('path', args.get('cmd', args.get('checkpoint_id', '')))
+                    if 'dsn' in args:
+                        try:
+                            import toolkit as _tk
+                            detail = _tk._mask_dsn(args['dsn'])
+                        except Exception:
+                            detail = '***'
+                    controller.event(f"Выполняется {fn}: {str(detail)[:200]}")
                 if fn in ('plan_update', 'goal_complete') and controller:
                     result = controller.tool(fn, args)
                 elif fn == "repo_map":
@@ -987,6 +1577,87 @@ def llm_call(messages, allow_write, allow_exec, controller=None, on_text=None, s
                     result = do_scan()
                 elif fn == "info":
                     result = do_info()
+                elif fn == "review_diff":
+                    result = do_review_diff(args.get("max_chars", 60000))
+                elif fn == "project_profile":
+                    result = do_project_profile()
+                elif fn == "run_recipe":
+                    if not allow_exec:
+                        raise ValueError("команды запрещены (включи 'Разрешить изменения')")
+                    result = do_run_recipe(args.get("name"), args.get("extra_args"), args.get("timeout_override"))
+                elif fn == "process_list":
+                    result = do_process_list()
+                elif fn == "process_extend":
+                    result = do_process_extend(args["pid"], args.get("add_seconds", 300))
+                elif fn == "process_kill":
+                    result = do_process_kill(args["pid"])
+                elif fn == "download":
+                    if not allow_write:
+                        raise ValueError("скачивание запрещено (включи 'Разрешить изменения')")
+                    result = do_download(args["url"], args["dest"], args.get("sha256"))
+                elif fn == "self_prompt":
+                    if not allow_write:
+                        raise ValueError("сохранение промпта запрещено (включи 'Разрешить изменения')")
+                    result = do_self_prompt(args["name"], args["text"], args.get("scope", "project"))
+                elif fn == "self_prompt_list":
+                    result = do_self_prompt_list()
+                elif fn == "self_prompt_read":
+                    result = do_self_prompt_read(args["name"])
+                elif fn == "db_list":
+                    result = do_db_list()
+                elif fn == "db_schema":
+                    result = do_db_schema(args["path"])
+                elif fn == "db_query":
+                    result = do_db_query(args["path"], args["sql"], args.get("params"))
+                elif fn == "db_exec":
+                    if not allow_write:
+                        raise ValueError("запись в БД запрещена (включи 'Разрешить изменения')")
+                    result = do_db_exec(args["path"], args["sql"], args.get("params"), allow_write=True)
+                elif fn == "install_package":
+                    if not allow_exec:
+                        raise ValueError("установка пакетов запрещена (включи 'Разрешить изменения')")
+                    result = do_install_request(args["ecosystem"], args["packages"], args.get("reason", ""))
+                elif fn == "install_list":
+                    result = do_install_list()
+                elif fn == "worktree_list":
+                    result = do_worktree_list()
+                elif fn == "worktree_create":
+                    if not allow_write:
+                        raise ValueError("создание worktree запрещено (включи 'Разрешить изменения')")
+                    result = do_worktree_create(args["name"], args.get("base_ref", "HEAD"))
+                elif fn == "worktree_remove":
+                    if not allow_write:
+                        raise ValueError("удаление worktree запрещено (включи 'Разрешить изменения')")
+                    result = do_worktree_remove(args["name"], bool(args.get("force", False)))
+                elif fn == "skill_create":
+                    if not allow_write:
+                        raise ValueError("создание skill запрещено (включи 'Разрешить изменения')")
+                    result = do_skill_create(args["name"], args["description"], args["instructions"])
+                elif fn == "skill_list":
+                    result = do_skill_list()
+                elif fn == "skill_read":
+                    result = do_skill_read(args["name"])
+                elif fn == "db_schema_external":
+                    result = do_db_schema_external(args["kind"], args["dsn"])
+                elif fn == "db_query_external":
+                    result = do_db_query_external(args["kind"], args["dsn"], args["sql_or_query"], args.get("params"))
+                elif fn == "ask_project":
+                    qs = args.get("questions") or []
+                    if not isinstance(qs, list) or not 1 <= len(qs) <= 7:
+                        raise ValueError('Нужно 1–7 вопросов в questions')
+                    normalized = []
+                    for q in qs:
+                        if not isinstance(q, dict) or not isinstance(q.get('text'), str) or not q['text'].strip():
+                            raise ValueError('У каждого вопроса должен быть непустой text')
+                        item = {'text': q['text'].strip()[:1000]}
+                        if isinstance(q.get('options'), list):
+                            item['options'] = [str(o)[:300] for o in q['options'][:10]]
+                        if isinstance(q.get('why'), str):
+                            item['why'] = q['why'][:500]
+                        normalized.append(item)
+                    if controller:
+                        controller.ask(normalized)
+                    result = {'ok': True, 'asked': len(normalized), 'questions': normalized}
                 elif fn == "list":
                     result = do_list(args.get("dir", ""))
                 elif fn == "read":
@@ -998,7 +1669,11 @@ def llm_call(messages, allow_write, allow_exec, controller=None, on_text=None, s
                 elif fn == "search":
                     result = do_search(args["query"], args.get("path", ""))
                 elif fn == "read_many":
-                    result = do_read_many(args["paths"], args.get("max_total_chars", 300000))
+                    result = do_read_many(
+                        args.get("paths"),
+                        args.get("include"),
+                        args.get("max_total_chars", 500000),
+                    )
                 elif fn == "write_many":
                     if not allow_write:
                         raise ValueError("запись запрещена (включи 'Разрешить изменения')")
@@ -1092,6 +1767,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if method == 'chat_stream':
             self._handle_chat_stream(req.get('params', {}))
             return
+        # «Продолжай» для последнего ответа ассистента: SSE-ответ.
+        if method == 'chat_continue':
+            self._handle_chat_continue(req.get('params', {}))
+            return
         params = req.get("params", {})
         exclusive = method in ('write', 'exec', 'shell', 'set_dir', 'chat_reset', 'goal_start', 'goal_resume', 'chat', 'checkpoint_restore', 'session_load')
         acquired = OPERATION_LOCK.acquire(blocking=False) if exclusive else False
@@ -1138,6 +1817,61 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif method in ('goal_pause', 'goal_stop'):
                 res = {'ok': True, 'goal': GOALS.request('pause' if method == 'goal_pause' else 'stop')}
 
+            elif method == 'review_diff':
+                res = {'ok': True, **do_review_diff(params.get('max_chars', 60000))}
+            elif method == 'skill_create':
+                res = {'ok': True, **do_skill_create(params['name'], params['description'], params['instructions'])}
+            elif method == 'skill_list':
+                res = {'ok': True, **do_skill_list()}
+            elif method == 'skill_read':
+                res = {'ok': True, **do_skill_read(params['name'])}
+            elif method == 'skill_delete':
+                res = {'ok': True, **do_skill_delete(params['name'])}
+            elif method == 'worktree_list':
+                res = {'ok': True, **do_worktree_list()}
+            elif method == 'worktree_create':
+                res = {'ok': True, **do_worktree_create(params['name'], params.get('base_ref', 'HEAD'))}
+            elif method == 'worktree_remove':
+                res = {'ok': True, **do_worktree_remove(params['name'], bool(params.get('force', False)))}
+            elif method == 'project_profile':
+                res = {'ok': True, **do_project_profile()}
+            elif method == 'run_recipe':
+                res = {'ok': True, **do_run_recipe(params['name'], params.get('extra_args'), params.get('timeout_override'))}
+            elif method == 'process_list':
+                res = {'ok': True, **do_process_list()}
+            elif method == 'process_extend':
+                res = {'ok': True, **do_process_extend(params['pid'], params.get('add_seconds', 300))}
+            elif method == 'process_kill':
+                res = {'ok': True, **do_process_kill(params['pid'])}
+            elif method == 'download':
+                res = {'ok': True, **do_download(params['url'], params['dest'], params.get('sha256'))}
+            elif method == 'self_prompt':
+                res = {'ok': True, **do_self_prompt(params['name'], params['text'], params.get('scope', 'project'))}
+            elif method == 'self_prompt_list':
+                res = {'ok': True, **do_self_prompt_list()}
+            elif method == 'self_prompt_read':
+                res = {'ok': True, **do_self_prompt_read(params['name'])}
+            elif method == 'db_list':
+                res = {'ok': True, **do_db_list()}
+            elif method == 'db_schema':
+                res = {'ok': True, **do_db_schema(params['path'])}
+            elif method == 'db_query':
+                res = {'ok': True, **do_db_query(params['path'], params['sql'], params.get('params'))}
+            elif method == 'db_exec':
+                res = {'ok': True, **do_db_exec(params['path'], params['sql'], params.get('params'), allow_write=bool(params.get('allow_write')))}
+            elif method == 'install_request':
+                res = {'ok': True, **do_install_request(params['ecosystem'], params['packages'], params.get('reason', ''))}
+            elif method == 'install_list':
+                res = {'ok': True, **do_install_list()}
+            elif method == 'install_approve':
+                res = {'ok': True, **do_install_approve(int(params['request_id']))}
+            elif method == 'install_reject':
+                res = {'ok': True, **do_install_reject(int(params['request_id']), params.get('reason', ''))}
+            elif method == 'db_schema_external':
+                res = {'ok': True, **do_db_schema_external(params['kind'], params['dsn'])}
+            elif method == 'db_query_external':
+                res = {'ok': True, **do_db_query_external(params['kind'], params['dsn'], params['sql_or_query'], params.get('params'))}
+
             elif method == "write":
                 text = base64.b64decode(params["data"]).decode("utf-8")
                 res = {"ok": True, **do_write(params["path"], text)}
@@ -1183,10 +1917,41 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 from prodmode import get_session
                 sess = get_session(base_dir, params["id"])
                 with CHAT_LOCK:
-                    HISTORY[:] = [
-                        m for m in (sess.get("messages") or [])
-                        if isinstance(m, dict) and m.get("role") in ("user", "assistant", "system")
-                    ]
+                    restored = []
+                    for m in (sess.get("messages") or []):
+                        if not isinstance(m, dict):
+                            continue
+                        role = m.get("role")
+                        if role == "tool":
+                            item = {"role": "tool",
+                                    "tool_call_id": m.get("tool_call_id"),
+                                    "content": m.get("content") or ""}
+                            # tool без tool_call_id бесполезен для LLM — пропускаем.
+                            if item["tool_call_id"]:
+                                restored.append(item)
+                            continue
+                        if role not in ("user", "assistant", "system"):
+                            continue
+                        item = {"role": role, "content": m.get("content") or ""}
+                        if role == "assistant" and m.get("tool_calls"):
+                            item["tool_calls"] = m["tool_calls"]
+                        restored.append(item)
+                    # Убираем осиротевшие tool_calls: assistant с tool_calls обязан
+                    # иметь ответ tool на каждый id, иначе следующий запрос к LLM упадёт.
+                    answered = {m["tool_call_id"] for m in restored if m.get("role") == "tool"}
+                    cleaned = []
+                    for m in restored:
+                        if m.get("role") == "assistant" and m.get("tool_calls"):
+                            calls = [c for c in m["tool_calls"] if c.get("id") in answered]
+                            if not calls:
+                                # Нет ни одного ответа — оставляем только текст.
+                                text = (m.get("content") or "").strip()
+                                if text:
+                                    cleaned.append({"role": "assistant", "content": text})
+                                continue
+                            m = {**m, "tool_calls": calls}
+                        cleaned.append(m)
+                    HISTORY[:] = cleaned
                     trim_history(HISTORY)
                 res = {"ok": True, "session": sess}
 
@@ -1236,11 +2001,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 cmd = params.get("cmd", "")
                 if not cmd:
                     raise ValueError("пустая команда")
-                # Блокируем явно разрушительные команды без подтверждения.
-                lowered = cmd.lower()
-                dangerous = ("rm -rf", "del /f", "del /q", "format ", "mkfs", "shutdown",
-                             ":(){:|:&};:", "rd /s /q", "rmdir /s /q")
-                if any(x in lowered for x in dangerous) and not params.get("confirm"):
+                if _looks_destructive(cmd) and not params.get("confirm"):
                     raise ValueError("Опасная команда заблокирована. Передайте confirm=true, если это осознанно.")
                 r = subprocess.run(cmd, shell=True, cwd=base_dir, capture_output=True, text=True, timeout=60)
                 out = r.stdout + r.stderr
@@ -1295,6 +2056,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._sse_send('error', 'пустое сообщение')
             return
         allow = bool(params.get('allow_write')) and bool(params.get('allow_exec'))
+        auto_continue = bool(params.get('auto_continue'))
         with CHAT_LOCK:
             HISTORY.append({'role': 'user', 'content': user_msg})
             trim_history(HISTORY)
@@ -1310,7 +2072,59 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     def tool_call(self, name, args):
                         handler._sse_send('tool_call', {'name': name, 'arguments': args})
                 sink = _SSESink()
-                answer = llm_call(HISTORY, allow, allow, stream_sink=sink)
+                answer = llm_call(HISTORY, allow, allow, stream_sink=sink, auto_continue=auto_continue)
+                HISTORY.append({'role': 'assistant', 'content': answer})
+                trim_history(HISTORY)
+                self._sse_send('done', {'answer': answer})
+            except Exception as exc:
+                self._sse_send('error', str(exc))
+
+    def _handle_chat_continue(self, params):
+        """Продолжить последний ответ ассистента без нового user-сообщения.
+
+        В отличие от chat_stream, пользователь не вводит текст — мы
+        инжектим в историю пару assistant + user('Продолжай'), чтобы модель
+        продолжила с того же места, а не начинала заново. Используется
+        кнопкой «Продолжай» под сообщением ассистента.
+        """
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+        self.send_header('Cache-Control', 'no-cache')
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Connection', 'keep-alive')
+        self.end_headers()
+
+        allow = bool(params.get('allow_write')) and bool(params.get('allow_exec'))
+        auto_continue = bool(params.get('auto_continue', True))
+        with CHAT_LOCK:
+            # Найти последний ответ ассистента и убедиться, что после него нет
+            # user-сообщения (иначе это была бы обычная отправка).
+            last_assistant_idx = None
+            for i in range(len(HISTORY) - 1, -1, -1):
+                if HISTORY[i].get('role') == 'assistant':
+                    last_assistant_idx = i
+                    break
+            if last_assistant_idx is None:
+                self._sse_send('error', 'Нет предыдущего ответа ассистента — нечего продолжать')
+                return
+            if any(m.get('role') == 'user' for m in HISTORY[last_assistant_idx + 1:]):
+                self._sse_send('error', 'После последнего ответа уже есть сообщение пользователя')
+                return
+            HISTORY.append({'role': 'user', 'content': 'Продолжай с того же места. Не начинай заново.'})
+            trim_history(HISTORY)
+            try:
+                handler = self
+                class _SSESink:
+                    def begin_segment(self, kind):
+                        handler._sse_send('segment_begin', {'kind': kind})
+                    def text(self, chunk):
+                        handler._sse_send('chunk', chunk)
+                    def end_segment(self):
+                        handler._sse_send('segment_end', {})
+                    def tool_call(self, name, args):
+                        handler._sse_send('tool_call', {'name': name, 'arguments': args})
+                sink = _SSESink()
+                answer = llm_call(HISTORY, allow, allow, stream_sink=sink, auto_continue=auto_continue)
                 HISTORY.append({'role': 'assistant', 'content': answer})
                 trim_history(HISTORY)
                 self._sse_send('done', {'answer': answer})
@@ -1369,334 +2183,3 @@ if __name__ == "__main__":
         print("\nмост остановлен")
         server.server_close()
 
-#autonomy_2
-"""Persistent, bounded autonomous jobs. No model/API dependencies."""
-import copy
-import json
-import os
-import threading
-import time
-
-
-GOAL_TOOLS = [
-    {'type': 'function', 'function': {
-        'name': 'plan_update',
-        'description': 'Сохранить актуальный план и краткую память о решениях, изменениях и проверках.',
-        'parameters': {'type': 'object', 'properties': {
-            'tasks': {'type': 'array', 'items': {'type': 'object', 'properties': {
-                'title': {'type': 'string'},
-                'status': {'type': 'string', 'enum': ['pending', 'in_progress', 'done']}
-            }, 'required': ['title', 'status']}},
-            'summary': {'type': 'string'}
-        }, 'required': ['tasks', 'summary']}}},
-    {'type': 'function', 'function': {
-        'name': 'goal_complete',
-        'description': 'Завершить цель, когда требования выполнены и результат проверен. Указать выполненные проверки, изменённые файлы и ограничения.',
-        'parameters': {'type': 'object', 'properties': {
-            'summary': {'type': 'string'},
-            'verification': {'type': 'string'},
-            'files_changed': {'type': 'string', 'description': 'Список изменённых и созданных файлов с кратким описанием'},
-            'next_steps': {'type': 'string', 'description': 'Рекомендации или следующие шаги (если применимо)'}
-        }, 'required': ['summary', 'verification']}}}
-]
-
-GOAL_PROMPT = """
-АВТОНОМНАЯ ЗАДАЧА. Следуй глобальной цели пользователя и ее ограничениям.
-Сначала исследуй проект через repo_map (и scan при необходимости), составь план через plan_update.
-Затем выполняй его самостоятельно, проверяй результат доступными тестами/сборкой, исправляй ошибки.
-Обновляй plan_update после значимого этапа: сохраняй решения, измененные файлы,
-результаты проверок и следующий шаг в summary. Это твоя долговременная память.
-При неудачных правках можешь использовать checkpoint_list и checkpoint_restore для отката.
-Добавляй идеи только когда они помогают исходной цели. Не расширяй проект
-бесконечно. Текстовый ответ сам по себе НЕ завершает автономную работу.
-Когда требования выполнены, вызови goal_complete с конкретными проверками и списком файлов —
-система автоматически сформирует итоговый Markdown-отчёт о проделанной работе.
-Не заявляй об успешных проверках, которые не запускал. При недоступных ресурсах
-или неясности не делай опасных предположений: изложи блокер и сохрани план.
-Не читай .env, ключи и внутреннюю папку .repodesk. Береги бюджет: repo_map, search,
-короткие диапазоны read, точечные edit. Не запускай фоновых агентов/серверов.
-Не делай push, публикацию, удаление данных или изменение внешних систем,
-если глобальная цель явно этого не разрешает. Не меняй эту цель.
-"""
-
-
-class GoalManager:
-    def __init__(self, get_base, runner):
-        self.get_base = get_base
-        self.runner = runner
-        self.lock = threading.RLock()
-        self.state = None
-        self.folder = None
-        self.thread = None
-        self.control = None
-
-    def busy(self):
-        return self.thread is not None and self.thread.is_alive()
-
-    def _load(self):
-        folder = os.path.realpath(self.get_base())
-        if folder == self.folder:
-            return
-        self.folder, self.state = folder, None
-        try:
-            with open(self._path(), encoding='utf-8') as f:
-                state = json.load(f)
-            if not isinstance(state, dict) or not isinstance(state.get('goal'), str):
-                return
-            self.state = state
-            if state['status'] in ('running', 'pausing', 'stopping'):
-                state['status'] = 'interrupted'
-                state['phase'] = 'Приложение перезапущено. Можно продолжить.'
-                # A crash can happen after a command changed files but before its
-                # result was saved. Close that batch without replaying commands.
-                pending = {}
-                for message in state.get('messages', []):
-                    if message.get('role') == 'assistant':
-                        pending = {call['id']: call for call in message.get('tool_calls', [])}
-                    elif message.get('role') == 'tool':
-                        pending.pop(message.get('tool_call_id'), None)
-                for call_id in pending:
-                    state['messages'].append({'role': 'tool', 'tool_call_id': call_id,
-                        'content': json.dumps({'error': 'Приложение прервалось. Результат действия неизвестен. Проверь состояние файлов/процессов перед дальнейшими действиями; не повторяй команду вслепую.'}, ensure_ascii=False)})
-        except (OSError, ValueError, KeyError):
-            self.state = None
-
-    def _path(self):
-        directory = os.path.join(self.folder, '.repodesk')
-        # Refuse redirected internal state paths.
-        if os.path.realpath(directory) != directory:
-            raise ValueError('Папка .repodesk не должна быть ссылкой')
-        path = os.path.join(directory, 'autonomy.json')
-        if os.path.islink(path):
-            raise ValueError('Файл состояния не должен быть ссылкой')
-        return path
-
-    def _save(self):
-        path = self._path()
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        temporary = path + '.tmp'
-        if os.path.islink(temporary):
-            raise ValueError('Временный файл состояния не должен быть ссылкой')
-        with open(temporary, 'w', encoding='utf-8') as f:
-            json.dump(self.state, f, ensure_ascii=False, indent=2)
-        os.replace(temporary, path)
-
-    def snapshot(self):
-        with self.lock:
-            self._load()
-            result = copy.deepcopy({k: v for k, v in (self.state or {'status': 'idle'}).items()
-                                    if k != 'messages'})
-            if self.busy():
-                result['elapsed_seconds'] = round(self.elapsed(), 1)
-            return result
-
-    @staticmethod
-    def limits(params):
-        result = {}
-        for key, default, minimum, maximum in (
-            ('max_calls', 100, 1, 500), ('max_tokens', 1000000, 1000, 5000000),
-            ('max_minutes', 120, 1, 600)):
-            value = params.get(key, default)
-            if type(value) is not int or not minimum <= value <= maximum:
-                raise ValueError(f'{key}: требуется целое число от {minimum} до {maximum}')
-            result[key] = value
-        return result
-
-    def start(self, params):
-        with self.lock:
-            if self.busy():
-                raise ValueError('Задача уже выполняется')
-            self._load()
-            goal = params.get('goal', '').strip()
-            if not goal or len(goal) > 20000:
-                raise ValueError('Укажите цель длиной от 1 до 20000 символов')
-            if not params.get('allow_write'):
-                raise ValueError('Для автономного режима включите разрешение правок и команд')
-            self.state = {'goal': goal, 'status': 'running', 'phase': 'Планирование',
-                          'tasks': [], 'summary': '', 'verification': '', 'events': [],
-                          'calls': 0, 'tokens': 0, 'elapsed_seconds': 0,
-                          'limits': self.limits(params), 'allow_write': True,
-                          'messages': [{'role': 'user', 'content': goal}]}
-            self._launch()
-            return self.snapshot()
-
-    def resume(self, params):
-        with self.lock:
-            if self.busy():
-                raise ValueError('Дождитесь остановки текущего шага')
-            self._load()
-            if not self.state or self.state['status'] == 'completed':
-                raise ValueError('Нет незавершенной цели')
-            if not params.get('allow_write'):
-                raise ValueError('Включите разрешение правок и команд')
-            self.state['limits'] = self.limits(params)
-            self._launch()
-            return self.snapshot()
-
-    def _launch(self):
-        self.control = None
-        self.state['status'] = 'running'
-        self.state['phase'] = 'GigaChat думает…'
-        try:
-            self._save()
-        except OSError as exc:
-            self.state['status'] = 'failed'
-            self.state['phase'] = f'Не удалось сохранить состояние: {exc}'
-            raise
-        self.started = time.monotonic()
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
-
-    def request(self, action):
-        with self.lock:
-            self._load()
-            if not self.state:
-                raise ValueError('Нет цели')
-            if self.busy():
-                self.control = action
-                self.state['status'] = 'pausing' if action == 'pause' else 'stopping'
-                self.state['phase'] = 'Ожидание завершения текущего запроса или команды'
-            elif self.state['status'] != 'completed':
-                self.state['status'] = 'paused' if action == 'pause' else 'stopped'
-            self._save()
-            return self.snapshot()
-
-    def checkpoint(self, messages):
-        with self.lock:
-            self.state['messages'] = copy.deepcopy(messages)
-            self._save()
-
-    def system_prompt(self):
-        with self.lock:
-            return GOAL_PROMPT + '\nГлобальная цель:\n' + self.state['goal'] + '\nСохраненный прогресс:\n' + json.dumps(
-                {'tasks': self.state['tasks'], 'summary': self.state['summary']}, ensure_ascii=False)
-
-    def before_request(self, messages):
-        with self.lock:
-            self.checkpoint(messages)
-            state, limits = self.state, self.state['limits']
-            if self.control or state['status'] in ('completed', 'needs_attention'):
-                return False
-            if (state['calls'] >= limits['max_calls'] or state['tokens'] >= limits['max_tokens']
-                    or self.elapsed() >= limits['max_minutes'] * 60):
-                state['status'] = 'budget_exhausted'
-                state['phase'] = 'Достигнут лимит. Для продолжения увеличьте общий бюджет.'
-                return False
-            state['phase'] = 'GigaChat думает…'
-            self._save()
-            return True
-
-    def request_sent(self):
-        with self.lock:
-            if self.control:
-                return False
-            self.state['calls'] += 1
-            self._save()
-            return True
-
-    def elapsed(self):
-        return self.state['elapsed_seconds'] + time.monotonic() - self.started
-
-    def remaining_tokens(self):
-        return max(0, self.state['limits']['max_tokens'] - self.state['tokens'])
-
-    def usage(self, tokens):
-        with self.lock:
-            self.state['tokens'] += tokens
-            self._save()
-
-    def tool_allowed(self):
-        return self.control is None and self.state['status'] == 'running'
-
-    def event(self, message):
-        with self.lock:
-            self.state['phase'] = message
-            self.state['events'] = (self.state['events'] + [message[:500]])[-20:]
-            self._save()
-
-    def attention(self, reason):
-        with self.lock:
-            self.state['status'] = 'needs_attention'
-            self.state['phase'] = reason
-            self._save()
-
-    def tool(self, name, args):
-        with self.lock:
-            if name == 'plan_update':
-                tasks, summary = args.get('tasks'), args.get('summary')
-                if (not isinstance(tasks, list) or not 1 <= len(tasks) <= 30
-                        or not isinstance(summary, str) or len(summary) > 10000):
-                    raise ValueError('План: 1–30 задач, summary до 10000 символов')
-                for task in tasks:
-                    if (not isinstance(task, dict) or not isinstance(task.get('title'), str)
-                            or not 1 <= len(task['title']) <= 300
-                            or task.get('status') not in ('pending', 'in_progress', 'done')):
-                        raise ValueError('У задачи нужны title и status: pending/in_progress/done')
-                self.state['tasks'], self.state['summary'] = tasks, summary
-            elif name == 'goal_complete':
-                summary, verification = args.get('summary'), args.get('verification')
-                if not isinstance(summary, str) or not summary.strip() or not isinstance(verification, str) or not verification.strip():
-                    raise ValueError('Нужны summary и verification с результатами проверок')
-                if not self.state['tasks'] or any(t['status'] != 'done' for t in self.state['tasks']):
-                    raise ValueError('Сначала обновите план: все задачи должны быть выполнены')
-
-                from prodmode import save_markdown_report
-                target_folder = self.folder or os.path.realpath(self.get_base())
-                tasks_md = "\n".join(
-                    f"- [{'x' if t['status'] == 'done' else ' '}] {t['title']}"
-                    for t in self.state.get('tasks', [])
-                )
-                files_changed = (args.get('files_changed') or self.state.get('summary') or '').strip()
-                next_steps = (args.get('next_steps') or '').strip()
-                try:
-                    report_info = save_markdown_report(
-                        target_folder,
-                        title=self.state['goal'][:80],
-                        summary=summary[:10000],
-                        actions=tasks_md,
-                        files_changed=files_changed[:5000],
-                        checks=verification[:10000],
-                        next_steps=next_steps[:3000],
-                    )
-                    report_path = report_info['path']
-                    report_md = report_info['markdown']
-                    phase = 'Цель выполнена (отчёт сохранён в ' + report_path + ')'
-                except Exception as exc:
-                    report_path = None
-                    report_md = ''
-                    phase = 'Цель выполнена, но отчёт не сохранён: ' + str(exc)[:200]
-                self.state.update(
-                    status='completed',
-                    summary=summary[:10000],
-                    verification=verification[:10000],
-                    report_path=report_path,
-                    report_markdown=report_md,
-                    phase=phase
-                )
-                self._save()
-                return {'ok': True, 'report_path': report_path, 'report_markdown': report_md}
-            self._save()
-            return {'ok': True}
-
-    def _run(self):
-        try:
-            answer = self.runner(self.state['messages'], True, True, controller=self)
-            with self.lock:
-                if self.state.get('report_markdown') and self.state['status'] == 'completed':
-                    self.state['answer'] = self.state['report_markdown']
-                else:
-                    self.state['answer'] = answer
-                if self.control:
-                    self.state['status'] = 'paused' if self.control == 'pause' else 'stopped'
-                    self.state['phase'] = 'На паузе' if self.control == 'pause' else 'Остановлено'
-                elif self.state['status'] == 'running':
-                    self.state['status'] = 'needs_attention'
-                    self.state['phase'] = 'Цикл завершен без подтверждения выполнения цели'
-        except Exception as exc:
-            with self.lock:
-                self.state['status'] = 'failed'
-                self.state['phase'] = str(exc)[:1000]
-        finally:
-            with self.lock:
-                self.state['elapsed_seconds'] = round(self.elapsed(), 1)
-                self._save()

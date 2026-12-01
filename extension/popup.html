@@ -23,6 +23,7 @@
       <span>RepoDesk</span>
     </div>
     <div class="spacer"></div>
+    <button class="win-btn" id="tb-view" title="Переключить IDE ↔ Чат (Ctrl+`) " aria-label="Вид">⤢ Чат</button>
     <button class="win-btn" id="tb-theme" title="Сменить тему" aria-label="Тема">◐</button>
     <button class="win-btn close" id="tb-close" title="Закрыть" aria-label="Закрыть">✕</button>
   </div>
@@ -114,6 +115,9 @@
 
       <div class="chat-box" id="chat"></div>
 
+      <div class="questions-panel" id="questions-panel" style="display:none;"></div>
+      <div class="install-panel" id="install-panel" style="display:none;"></div>
+
       <div class="chat-input-area">
         <div class="chat-input-wrap">
           <textarea id="chat-input" placeholder="Напиши задачу… (Ctrl+Enter)" rows="1"></textarea>
@@ -121,6 +125,9 @@
         </div>
         <div class="chat-actions">
           <label><input type="checkbox" id="allow-write" checked> Разрешить правки</label>
+          <label title="После ответа модели автоматически отправлять «Продолжай»">
+            <input type="checkbox" id="auto-continue"> Автопродолжение
+          </label>
           <span class="spacer"></span>
           <span id="chat-hint" style="font-size:11px;color:var(--text-muted);"></span>
         </div>

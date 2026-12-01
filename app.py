@@ -5,6 +5,13 @@ import time
 import http.server
 import webview
 
+# cmd.exe по умолчанию в CP866 — русские print'ы дают кракозябры.
+try:
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    sys.stderr.reconfigure(encoding='utf-8', errors='replace')
+except Exception:
+    pass
+
 # Определяем базовую директорию
 if getattr(sys, 'frozen', False):
     BASE_DIR = sys._MEIPASS

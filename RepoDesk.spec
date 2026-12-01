@@ -11,6 +11,8 @@ a = Analysis(
         ('bridge/bridge.py', 'bridge'),
         ('bridge/autonomy.py', 'bridge'),
         ('bridge/prodmode.py', 'bridge'),
+        # Новые инструменты: profile, recipes, skills, worktrees, install, db.
+        ('bridge/toolkit.py', 'bridge'),
     ],
     hiddenimports=[],
     hookspath=[],
