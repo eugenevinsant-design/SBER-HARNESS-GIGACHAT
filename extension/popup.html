@@ -45,6 +45,8 @@
       </div>
     </aside>
 
+    <div class="resizer" data-resize="sidebar" title="Перетащите, чтобы изменить ширину"></div>
+
     <!-- Центр: редактор + терминал -->
     <main class="panel editor-area">
       <div class="editor-header">
@@ -86,6 +88,8 @@
       </div>
     </main>
 
+    <div class="resizer" data-resize="chat" title="Перетащите, чтобы изменить ширину"></div>
+
     <!-- Правая панель: чат -->
     <aside class="panel chat-panel" id="chat-panel">
       <div class="chat-header">
@@ -120,8 +124,9 @@
 
       <div class="chat-input-area">
         <div class="chat-input-wrap">
-          <textarea id="chat-input" placeholder="Напиши задачу… (Ctrl+Enter)" rows="1"></textarea>
+          <textarea id="chat-input" placeholder="Напиши задачу… (Enter — отправить, Shift+Enter — новая строка)" rows="1"></textarea>
           <button class="btn-send" id="btn-send" title="Отправить">➤</button>
+          <button class="btn-stop" id="btn-chat-stop" title="Остановить ответ" style="display:none;">■</button>
         </div>
         <div class="chat-actions">
           <label><input type="checkbox" id="allow-write" checked> Разрешить правки</label>

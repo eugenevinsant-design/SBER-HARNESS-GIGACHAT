@@ -69,6 +69,42 @@ def _repodesk_dir(base_dir):
     return d
 
 
+def safe_replace(src, dst, retries=30, delay=0.1):
+    """Атомарная замена с retry для Windows (антивирус/индексатор держат файл).
+
+    Если os.replace падает с PermissionError (WinError 5/32), пробуем ещё раз
+    несколько сотен миллисекунд. В крайнем случае пишем напрямую в dst —
+    содержимое важнее атомарности.
+    """
+    import time as _time
+    last_exc = None
+    for _ in range(max(1, retries)):
+        try:
+            os.replace(src, dst)
+            return True
+        except PermissionError as exc:
+            last_exc = exc
+            _time.sleep(delay)
+        except OSError as exc:
+            last_exc = exc
+            _time.sleep(delay)
+    # Fallback: перезапись целевого файла напрямую, затем удаляем временный.
+    try:
+        with open(src, 'rb') as fsrc:
+            data = fsrc.read()
+        with open(dst, 'wb') as fdst:
+            fdst.write(data)
+        try:
+            os.remove(src)
+        except OSError:
+            pass
+        return True
+    except OSError:
+        if last_exc is not None:
+            raise last_exc
+        raise
+
+
 def _atomic_write_json(path, payload):
     parent = os.path.dirname(path)
     os.makedirs(parent, exist_ok=True)
@@ -77,7 +113,7 @@ def _atomic_write_json(path, payload):
     tmp_path = f"{path}.{uuid.uuid4().hex}.tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
-    os.replace(tmp_path, path)
+    safe_replace(tmp_path, path)
 
 
 def _read_json(path, default):
@@ -531,7 +567,7 @@ def save_markdown_report(
         tmp_path = f"{full_path}.{uuid.uuid4().hex}.tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
             f.write(markdown_text)
-        os.replace(tmp_path, full_path)
+        safe_replace(tmp_path, full_path)
 
         return {
             "ok": True,

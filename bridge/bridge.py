@@ -1043,6 +1043,26 @@ TOOLS = [
         }, "required": ["title", "summary"]}}}
 ]
 
+class _Cancelled(Exception):
+    """Пользователь запросил паузу/стоп — прерываем текущий запрос."""
+
+
+# Активные HTTP-ответы LLM: при отмене закрываем их из другого потока,
+# чтобы разблокировать чтение SSE, которое ждёт следующий чанк.
+_ACTIVE_STREAMS = set()
+_ACTIVE_STREAMS_LOCK = threading.Lock()
+
+
+def _cancel_active_streams():
+    with _ACTIVE_STREAMS_LOCK:
+        for resp in list(_ACTIVE_STREAMS):
+            try:
+                resp.close()
+            except Exception:
+                pass
+        _ACTIVE_STREAMS.clear()
+
+
 HISTORY = []  # история диалога в памяти
 CHAT_LOCK = threading.Lock()
 OPERATION_LOCK = threading.Lock()
@@ -1248,7 +1268,7 @@ def _describe_llm_error(code, body):
         return 'LLM HTTP 429: слишком часто запрашиваете, попробуйте позже. Тело: %s' % head
     return 'LLM HTTP %d: %s' % (code, head)
 
-def _llm_stream_chat(payload, on_text=None, timeout=120):
+def _llm_stream_chat(payload, on_text=None, timeout=120, cancel_event=None):
     """POST /chat/completions со stream=true. Парсит SSE Cloud.ru.
 
     Возвращает dict, эквивалентный не-стриминговому ответу:
@@ -1273,11 +1293,15 @@ def _llm_stream_chat(payload, on_text=None, timeout=120):
     finish_reason = None
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
+            with _ACTIVE_STREAMS_LOCK:
+                _ACTIVE_STREAMS.add(r)
             ctype = (r.headers.get('Content-Type') or '').lower()
             if 'text/html' in ctype:
                 raw = r.read(500)
                 raise ValueError('LLM вернул HTML вместо SSE (WAF). ' + repr(raw[:200]))
             for raw_line in r:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _Cancelled('Запрос прерван пользователем')
                 line = raw_line.decode('utf-8', errors='replace').strip()
                 if not line or line.startswith(':'):
                     continue
@@ -1316,11 +1340,22 @@ def _llm_stream_chat(payload, on_text=None, timeout=120):
                             slot['function']['arguments'] += fn['arguments']
                     if choice.get('finish_reason'):
                         finish_reason = choice['finish_reason']
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode('utf-8', errors='replace')
-        raise ValueError(_describe_llm_error(e.code, raw))
-    except urllib.error.URLError as e:
-        raise ValueError(f"LLM недоступен: {getattr(e, 'reason', e)}")
+    except _Cancelled:
+        raise
+    except (ValueError, OSError) as e:
+        # Закрытие сокета из другого потока даёт ValueError/OSError —
+        # трактуем это как отмену, если она запрошена.
+        if cancel_event is not None and cancel_event.is_set():
+            raise _Cancelled('Запрос прерван пользователем')
+        if isinstance(e, urllib.error.HTTPError):
+            raw = e.read().decode('utf-8', errors='replace')
+            raise ValueError(_describe_llm_error(e.code, raw))
+        if isinstance(e, urllib.error.URLError):
+            raise ValueError(f"LLM недоступен: {getattr(e, 'reason', e)}")
+        raise
+    finally:
+        with _ACTIVE_STREAMS_LOCK:
+            _ACTIVE_STREAMS.discard(locals().get('r'))
 
     message = {
         'role': 'assistant',
@@ -1486,7 +1521,10 @@ def llm_call(messages, allow_write, allow_exec, controller=None, on_text=None, s
                 try: stream_sink.text(chunk)
                 except Exception: pass
             try:
-                resp = _llm_stream_chat(payload, on_text=_sink_chunk, timeout=120)
+                resp = _llm_stream_chat(payload, on_text=_sink_chunk, timeout=120,
+                                        cancel_event=(controller.cancel_event if controller else None))
+            except _Cancelled:
+                raise
             except Exception:
                 if not getattr(_llm_stream_chat, '_any_text', False):
                     resp = _llm_post_json(req, timeout=90)
@@ -1508,16 +1546,26 @@ def llm_call(messages, allow_write, allow_exec, controller=None, on_text=None, s
                 or resp.get('tool_state_id')
                 or resp.get('functions_state_id'))
         calls = msg.get("tool_calls") or []
+        finish_reason = msg.get('finish_reason')
         if calls:
             print(f"мост: модель запросила инструменты: {[c['function']['name'] for c in calls]}")
         if not calls:
             answer = msg.get('content') or ''
             if not controller:
-                # Автопродолжение в обычном чате: если пользователь включил тумблер
-                # и модель НЕ задала вопрос (не закончила на '?'), шлём «Продолжай».
-                if auto_continue and answer and not answer.rstrip().endswith(('?', '？')):
+                # Автопродолжение в обычном чате:
+                # 1) если модель упёрлась в max_tokens (finish_reason == 'length'),
+                #    продолжаем всегда — иначе текст обрывается посреди шага;
+                # 2) если пользователь включил тумблер, продолжаем при непустом ответе,
+                #    кроме случая, когда модель явно закончила (короткий финальный
+                #    ответ без длинного перечисления шагов).
+                truncated = (finish_reason == 'length')
+                want_more = auto_continue and answer and len(answer) >= 200
+                if truncated or want_more:
                     messages.append({'role': 'assistant', 'content': answer[:10000]})
                     messages.append({'role': 'user', 'content': 'Продолжай с того же места. Не начинай заново.'})
+                    if stream_sink is not None:
+                        try: stream_sink.begin_segment('text')
+                        except Exception: pass
                     continue
                 return answer
             messages.append({'role': 'assistant', 'content': answer[:10000]})
@@ -1546,6 +1594,9 @@ def llm_call(messages, allow_write, allow_exec, controller=None, on_text=None, s
         if controller:
             controller.checkpoint(messages)
         for c in calls:
+            # Пользователь мог нажать «Стоп» между tool_calls одного ответа модели.
+            if controller and controller.should_stop():
+                raise _Cancelled('Задача остановлена пользователем')
             fn = c["function"]["name"]
             try:
                 args = json.loads(c["function"].get("arguments") or "{}")
@@ -1554,6 +1605,9 @@ def llm_call(messages, allow_write, allow_exec, controller=None, on_text=None, s
             if stream_sink is not None:
                 try: stream_sink.tool_call(fn, args)
                 except Exception: pass
+                if hasattr(stream_sink, 'tool_start'):
+                    try: stream_sink.tool_start(fn, args)
+                    except Exception: pass
             try:
                 if controller and not controller.tool_allowed():
                     raise ValueError('Действие не выполнено: задача остановлена или на паузе')
@@ -1569,6 +1623,12 @@ def llm_call(messages, allow_write, allow_exec, controller=None, on_text=None, s
                         except Exception:
                             detail = '***'
                     controller.event(f"Выполняется {fn}: {str(detail)[:200]}")
+                elif stream_sink is not None and hasattr(stream_sink, 'status'):
+                    try:
+                        detail = args.get('path') or args.get('cmd') or args.get('query') or ''
+                        stream_sink.status(f"Выполняется {fn}{': ' + str(detail)[:120] if detail else ''}…")
+                    except Exception:
+                        pass
                 if fn in ('plan_update', 'goal_complete') and controller:
                     result = controller.tool(fn, args)
                 elif fn == "repo_map":
@@ -1733,6 +1793,15 @@ def llm_call(messages, allow_write, allow_exec, controller=None, on_text=None, s
                 consecutive_errors = 0
             if repeat_hint and isinstance(result, dict):
                 result = {**result, 'note': (result.get('note', '') + repeat_hint).strip()}
+            if stream_sink is not None and hasattr(stream_sink, 'tool_end'):
+                try:
+                    ok = not (isinstance(result, dict) and result.get('error'))
+                    preview = ''
+                    if isinstance(result, dict):
+                        preview = str(result.get('error') or result.get('stdout') or result.get('output') or result.get('summary') or '')[:200]
+                    stream_sink.tool_end(fn, bool(ok), preview)
+                except Exception:
+                    pass
             messages.append({
                 "role": "tool",
                 "tool_call_id": c["id"],
@@ -1746,7 +1815,7 @@ def llm_call(messages, allow_write, allow_exec, controller=None, on_text=None, s
     return "(превышено число шагов вызова инструментов)"
 
 from autonomy import GoalManager
-GOALS = GoalManager(lambda: base_dir, llm_call)
+GOALS = GoalManager(lambda: base_dir, llm_call, on_cancel=_cancel_active_streams)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -2016,6 +2085,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 print(f"мост: Рабочая папка изменена на {globals()['base_dir']}")
                 res = {"ok": True, "base_dir": globals()['base_dir']}
 
+            elif method == "chat_cancel":
+                # Прерываем активный запрос обычного чата: закрываем HTTP-ответ
+                # LLM, чтение SSE разблокируется и завершится ошибкой/отменой.
+                _cancel_active_streams()
+                res = {"ok": True}
+
             elif method == "chat_reset":
                 HISTORY.clear()
                 res = {"ok": True}
@@ -2071,6 +2146,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         handler._sse_send('segment_end', {})
                     def tool_call(self, name, args):
                         handler._sse_send('tool_call', {'name': name, 'arguments': args})
+                    def tool_start(self, name, args):
+                        handler._sse_send('tool_start', {'name': name, 'arguments': args})
+                    def tool_end(self, name, ok, preview):
+                        handler._sse_send('tool_end', {'name': name, 'ok': ok, 'preview': preview})
+                    def status(self, text):
+                        handler._sse_send('status', {'text': text})
                 sink = _SSESink()
                 answer = llm_call(HISTORY, allow, allow, stream_sink=sink, auto_continue=auto_continue)
                 HISTORY.append({'role': 'assistant', 'content': answer})
@@ -2123,6 +2204,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         handler._sse_send('segment_end', {})
                     def tool_call(self, name, args):
                         handler._sse_send('tool_call', {'name': name, 'arguments': args})
+                    def tool_start(self, name, args):
+                        handler._sse_send('tool_start', {'name': name, 'arguments': args})
+                    def tool_end(self, name, ok, preview):
+                        handler._sse_send('tool_end', {'name': name, 'ok': ok, 'preview': preview})
+                    def status(self, text):
+                        handler._sse_send('status', {'text': text})
                 sink = _SSESink()
                 answer = llm_call(HISTORY, allow, allow, stream_sink=sink, auto_continue=auto_continue)
                 HISTORY.append({'role': 'assistant', 'content': answer})

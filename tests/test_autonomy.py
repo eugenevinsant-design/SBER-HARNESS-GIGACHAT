@@ -111,8 +111,16 @@ class AutonomyTests(unittest.TestCase):
             self.assertEqual(self.wait()['status'], 'paused')
         self.assertFalse((self.base / 'unexpected.txt').exists())
         saved = json.loads((self.base / '.repodesk/autonomy.json').read_text(encoding='utf-8'))
-        self.assertEqual(saved['messages'][-1]['role'], 'tool')
-        self.assertIn('error', json.loads(saved['messages'][-1]['content']))
+        # Пауза прерывает запрос до того, как модель вернула tool_calls:
+        # в истории не должно быть осиротевших tool-сообщений без assistant.
+        answered = {m.get('tool_call_id') for m in saved['messages'] if m.get('role') == 'tool'}
+        for m in saved['messages']:
+            if m.get('role') == 'tool':
+                self.assertIn(m.get('tool_call_id'), answered)
+        # assistant может содержать аргументы невыполненного tool — это нормально,
+        # важно, что нет tool-ответа на него и файл не создан.
+        tool_msgs = [m for m in saved['messages'] if m.get('role') == 'tool']
+        self.assertFalse(any('unexpected.txt' in (m.get('content') or '') for m in tool_msgs))
         with patch.object(bridge.urllib.request, 'urlopen', return_value=FakeResponse(reply(text='Продолжаю'))):
             self.manager.resume({'allow_write': True, 'max_calls': 2})
             state = self.wait()

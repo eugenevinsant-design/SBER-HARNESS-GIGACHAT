@@ -44,6 +44,24 @@ let goalState = { status: 'idle' };
 let lastGoalStatus = 'idle';
 let pollingGoal = false;
 let chatBusy = false;
+let chatAbort = null;   // AbortController активного ответа обычного чата
+
+function setChatBusy(busy) {
+  chatBusy = busy;
+  const send = document.getElementById('btn-send');
+  const stop = document.getElementById('btn-chat-stop');
+  if (send) send.style.display = busy ? 'none' : '';
+  if (stop) stop.style.display = busy ? '' : 'none';
+  if (send) send.disabled = busy;
+}
+
+async function cancelChat() {
+  try { if (chatAbort) chatAbort.abort(); } catch (_) {}
+  chatAbort = null;
+  try { await call('chat_cancel', {}); } catch (_) {}
+  setChatBusy(false);
+  status('Остановлено');
+}
 
 // --- контекст и автосохранение ---
 let selectedFiles = new Set();         // файлы, отмеченные для контекста
@@ -62,6 +80,43 @@ let lastSavedSnapshot = null;          // оставлено для совмес
 function status(text) {
   const el = document.getElementById('status-text');
   if (el) el.textContent = text;
+}
+
+let _toolSeq = 0;
+function appendToolCard(box, name, args) {
+  const wrapper = document.createElement('div');
+  wrapper.className = 'msg assistant';
+  const card = document.createElement('div');
+  card.className = 'bubble tool-call running';
+  card.dataset.toolId = 'tool-' + (++_toolSeq);
+  let argStr = '';
+  try { argStr = JSON.stringify(args); } catch (_) {}
+  const shortArgs = argStr.length > 120 ? argStr.slice(0, 120) + '…' : argStr;
+  card.innerHTML = `<span class="tool-icon">⚙</span> <b>${name}</b> <code style="opacity:.7">${shortArgs}</code> <span class="tool-state">выполняется…</span>`;
+  wrapper.appendChild(card);
+  box.appendChild(wrapper);
+  box.scrollTop = box.scrollHeight;
+  return card.dataset.toolId;
+}
+
+function finishToolCard(box, name, ok, preview) {
+  const cards = box.querySelectorAll('.tool-call.running');
+  const card = cards.length ? cards[cards.length - 1] : null;
+  if (!card) return;
+  card.classList.remove('running');
+  card.classList.add(ok ? 'ok' : 'err');
+  const st = card.querySelector('.tool-state');
+  if (st) {
+    st.textContent = ok ? '✓ готово' : '✗ ошибка';
+    if (preview) st.title = preview;
+  }
+  if (preview && !ok) {
+    const p = document.createElement('div');
+    p.className = 'tool-preview';
+    p.textContent = preview;
+    card.appendChild(p);
+  }
+  box.scrollTop = box.scrollHeight;
 }
 
 function setConnection(online) {
@@ -118,49 +173,67 @@ function renderQuestions(goal) {
   panel.style.display = 'block';
   panel.innerHTML = '';
   const title = document.createElement('div');
-  title.style.cssText = 'font-weight:600;margin-bottom:8px;font-size:12.5px;';
-  title.textContent = `GigaChat уточняет (${qs.length}):`;
+  title.className = 'questions-title';
+  title.textContent = `GigaChat уточняет (${qs.length})`;
   panel.appendChild(title);
   const inputs = [];
   qs.forEach((q, i) => {
-    const row = document.createElement('div');
-    row.style.cssText = 'margin-bottom:8px;font-size:12px;';
+    const card = document.createElement('div');
+    card.className = 'question-card';
     const label = document.createElement('div');
+    label.className = 'question-label';
     label.textContent = `${i + 1}. ${q.text}`;
     if (q.why) {
       const why = document.createElement('div');
-      why.style.cssText = 'font-size:11px;color:var(--text-muted);margin-left:14px;';
-      why.textContent = `(${q.why})`;
+      why.className = 'question-why';
+      why.textContent = q.why;
       label.appendChild(why);
     }
-    row.appendChild(label);
-    if (Array.isArray(q.options) && q.options.length) {
-      const sel = document.createElement('select');
-      sel.style.cssText = 'width:100%;margin-top:4px;background:var(--bg-secondary);color:var(--text-primary);border:1px solid var(--border);border-radius:4px;padding:3px;';
-      const empty = document.createElement('option');
-      empty.value = ''; empty.textContent = '— выберите или впишите ниже —';
-      sel.appendChild(empty);
-      q.options.forEach(opt => {
-        const o = document.createElement('option'); o.value = opt; o.textContent = opt;
-        sel.appendChild(o);
+    card.appendChild(label);
+    const opts = Array.isArray(q.options) ? q.options.filter(o => String(o).trim()) : [];
+    const name = `q-${i}-${Math.random().toString(36).slice(2, 8)}`;
+    const customInput = document.createElement('input');
+    customInput.type = 'text';
+    customInput.className = 'question-custom';
+    customInput.placeholder = opts.length ? 'Свой вариант…' : 'Ответ…';
+    const getAnswer = () => {
+      const picked = card.querySelector(`input[name="${name}"]:checked`);
+      if (picked && picked.value === '__custom__') return customInput.value.trim();
+      if (picked) return picked.value;
+      return customInput.value.trim();
+    };
+    if (opts.length) {
+      const group = document.createElement('div');
+      group.className = 'question-options';
+      opts.forEach((opt, j) => {
+        const optRow = document.createElement('label');
+        optRow.className = 'question-option';
+        const radio = document.createElement('input');
+        radio.type = 'radio'; radio.name = name; radio.value = opt;
+        if (j === 0) radio.checked = true;
+        radio.onchange = () => { customInput.value = ''; };
+        const txt = document.createElement('span');
+        txt.textContent = opt;
+        optRow.appendChild(radio); optRow.appendChild(txt);
+        group.appendChild(optRow);
       });
-      row.appendChild(sel);
-      const inp = document.createElement('input');
-      inp.type = 'text';
-      inp.placeholder = 'или свой вариант…';
-      inp.style.cssText = 'width:100%;margin-top:4px;background:var(--bg-secondary);color:var(--text-primary);border:1px solid var(--border);border-radius:4px;padding:3px;font-size:12px;';
-      sel.onchange = () => { if (sel.value) inp.value = sel.value; };
-      row.appendChild(inp);
-      inputs.push(() => (inp.value || sel.value || '').trim());
+      const customRow = document.createElement('label');
+      customRow.className = 'question-option';
+      const customRadio = document.createElement('input');
+      customRadio.type = 'radio'; customRadio.name = name; customRadio.value = '__custom__';
+      customRadio.onchange = () => { customInput.focus(); };
+      const customTxt = document.createElement('span');
+      customTxt.textContent = 'Свой вариант:';
+      customRow.appendChild(customRadio); customRow.appendChild(customTxt);
+      group.appendChild(customRow);
+      card.appendChild(group);
+      customInput.oninput = () => { if (customInput.value) customRadio.checked = true; };
+      card.appendChild(customInput);
     } else {
-      const inp = document.createElement('input');
-      inp.type = 'text';
-      inp.placeholder = 'Ответ…';
-      inp.style.cssText = 'width:100%;margin-top:4px;background:var(--bg-secondary);color:var(--text-primary);border:1px solid var(--border);border-radius:4px;padding:3px;font-size:12px;';
-      row.appendChild(inp);
-      inputs.push(() => inp.value.trim());
+      card.appendChild(customInput);
     }
-    panel.appendChild(row);
+    inputs.push(getAnswer);
+    panel.appendChild(card);
   });
   const submit = document.createElement('button');
   submit.className = 'btn btn-primary';
@@ -265,7 +338,10 @@ function renderGoal(goal) {
   renderInstallPanel();
   const busy = ['running', 'pausing', 'stopping'].includes(goal.status);
   document.getElementById('goal-pause').disabled = goal.status !== 'running';
-  document.getElementById('goal-stop').disabled = !busy || goal.status === 'stopping';
+  // Стоп остаётся активным при stopping — повторный клик не вредит,
+  // а пользователь видит, что запрос принят.
+  document.getElementById('goal-stop').disabled = !busy;
+  document.getElementById('goal-stop').textContent = goal.status === 'stopping' ? 'Останавливаю…' : 'Стоп';
   document.getElementById('goal-resume').disabled = busy || ['idle', 'completed'].includes(goal.status);
   document.getElementById('btn-send').disabled = busy || chatBusy;
   document.getElementById('btn-open-folder').disabled = busy;
@@ -751,25 +827,15 @@ async function streamChat(msg, allow) {
     accumulated = '';
   };
 
-  const appendToolCall = (name, args) => {
-    const wrapper = document.createElement('div');
-    wrapper.className = 'msg assistant';
-    const card = document.createElement('div');
-    card.className = 'bubble tool-call';
-    const argStr = (() => {
-      try { return JSON.stringify(args); } catch (_) { return ''; }
-    })();
-    const shortArgs = argStr.length > 120 ? argStr.slice(0, 120) + '…' : argStr;
-    card.innerHTML = `<span class="tool-icon">⚙</span> <b>${name}</b> <code style="opacity:.7">${shortArgs}</code>`;
-    wrapper.appendChild(card);
-    box.appendChild(wrapper);
-    box.scrollTop = box.scrollHeight;
-  };
+  const appendToolCall = (name, args) => appendToolCard(box, name, args);
+  const finishToolCall = (name, ok, preview) => finishToolCard(box, name, ok, preview);
 
   const autoContinue = !!document.getElementById('auto-continue')?.checked;
+  chatAbort = new AbortController();
   const resp = await fetch(`${BRIDGE}/chat_stream`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
+    signal: chatAbort.signal,
     body: JSON.stringify({ tok: TOK, method: 'chat_stream',
       params: { msg, allow_write: allow, allow_exec: allow, auto_continue: autoContinue } }),
   });
@@ -804,6 +870,13 @@ async function streamChat(msg, allow) {
       } else if (ev.event === 'tool_call') {
         finishSegment();
         appendToolCall(ev.data.name, ev.data.arguments);
+      } else if (ev.event === 'tool_start') {
+        finishSegment();
+        appendToolCall(ev.data.name, ev.data.arguments);
+      } else if (ev.event === 'tool_end') {
+        finishToolCall(ev.data.name, ev.data.ok, ev.data.preview);
+      } else if (ev.event === 'status') {
+        status(ev.data.text || '');
       } else if (ev.event === 'done') {
         finalAnswer = (ev.data && ev.data.answer) || accumulated;
       } else if (ev.event === 'error') {
@@ -848,36 +921,36 @@ async function sendChat() {
       // Откатываем оптимистичный статус при ошибке, иначе автозона навсегда заблокирована.
       goalState = { ...(goalState || {}), status: previousStatus || 'idle' };
       addChat('error', e.message);
-      chatBusy = false;
-      document.getElementById('btn-send').disabled = false;
+      setChatBusy(false);
     }
     return;
   }
   input.value = "";
   addChat("user", msg);
-  chatBusy = true;
-  document.getElementById('btn-send').disabled = true;
+  setChatBusy(true);
   status('GigaChat думает…');
   try {
     await streamChat(msg, allow);
     loadFileTree();
   } catch (e) {
-    addChat("error", e.message || "ошибка связи с мостом");
-  } finally { chatBusy = false; document.getElementById('btn-send').disabled = false; status('Готово'); }
+    if (e && e.name === 'AbortError') addChat('assistant', 'Остановлено пользователем');
+    else addChat("error", e.message || "ошибка связи с мостом");
+  } finally { setChatBusy(false); status('Готово'); chatAbort = null; }
 }
 
 async function continueChat() {
   if (chatBusy) return;
   const allow = document.getElementById("allow-write").checked;
   const autoContinue = !!document.getElementById('auto-continue')?.checked;
-  chatBusy = true;
-  document.getElementById('btn-send').disabled = true;
+  setChatBusy(true);
   status('Продолжаю…');
   try {
     // Используем тот же потоковый разбор, что и в streamChat, но эндпоинт другой.
+    chatAbort = new AbortController();
     const resp = await fetch(`${BRIDGE}/chat_continue`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: chatAbort.signal,
       body: JSON.stringify({ tok: TOK, method: 'chat_continue',
         params: { allow_write: allow, allow_exec: allow, auto_continue: autoContinue } }),
     });
@@ -938,6 +1011,12 @@ async function continueChat() {
           if (!rafPending) { rafPending = true; requestAnimationFrame(renderCurrent); }
         }
         else if (ev.event === 'segment_end') { renderCurrent(); finishSegment(); }
+        else if (ev.event === 'tool_call' || ev.event === 'tool_start') {
+          finishSegment();
+          appendToolCard(box, ev.data.name, ev.data.arguments);
+        }
+        else if (ev.event === 'tool_end') { finishToolCard(box, ev.data.name, ev.data.ok, ev.data.preview); }
+        else if (ev.event === 'status') { status(ev.data.text || ''); }
         else if (ev.event === 'done') { /* финальный ответ */ }
         else if (ev.event === 'error') { errorMessage = ev.data; }
       }
@@ -946,11 +1025,12 @@ async function continueChat() {
     if (errorMessage) throw new Error(errorMessage);
     loadFileTree();
   } catch (e) {
-    addChat('error', e.message || 'ошибка продолжения');
+    if (e && e.name === 'AbortError') addChat('assistant', 'Остановлено пользователем');
+    else addChat('error', e.message || 'ошибка продолжения');
   } finally {
-    chatBusy = false;
-    document.getElementById('btn-send').disabled = false;
+    setChatBusy(false);
     status('Готово');
+    chatAbort = null;
   }
 }
 
@@ -1056,6 +1136,51 @@ async function runTerminalCommand(cmd) {
   prompt();
 }
 
+// --- Resizable panels ---
+function initResizers() {
+  const MIN = 160, MAX = 900;
+  const root = document.documentElement;
+  const savedSidebar = parseInt(localStorage.getItem('repodesk-sidebar-w') || '', 10);
+  const savedChat = parseInt(localStorage.getItem('repodesk-chat-w') || '', 10);
+  if (savedSidebar) root.style.setProperty('--sidebar-w', savedSidebar + 'px');
+  if (savedChat) root.style.setProperty('--chat-w', savedChat + 'px');
+
+  const startDrag = (kind, ev) => {
+    ev.preventDefault();
+    const isSidebar = kind === 'sidebar';
+    const startX = ev.clientX;
+    const el = document.querySelector(isSidebar ? '.sidebar' : '.chat-panel');
+    const startW = el.getBoundingClientRect().width;
+    const varName = isSidebar ? '--sidebar-w' : '--chat-w';
+    const resizeEl = ev.currentTarget;
+    resizeEl.classList.add('active');
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    const onMove = (e) => {
+      const delta = isSidebar ? (e.clientX - startX) : (startX - e.clientX);
+      const w = Math.max(MIN, Math.min(MAX, startW + delta));
+      root.style.setProperty(varName, w + 'px');
+      if (editor && editor.layout) { try { editor.layout(); } catch (_) {} }
+    };
+    const onUp = () => {
+      resizeEl.classList.remove('active');
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      const finalW = Math.round(el.getBoundingClientRect().width);
+      localStorage.setItem(isSidebar ? 'repodesk-sidebar-w' : 'repodesk-chat-w', String(finalW));
+      if (editor && editor.layout) { try { editor.layout(); } catch (_) {} }
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  };
+
+  document.querySelectorAll('.resizer').forEach(r => {
+    r.addEventListener('mousedown', (ev) => startDrag(r.dataset.resize, ev));
+  });
+}
+
 // --- Инициализация ---
 window.addEventListener("DOMContentLoaded", async () => {
   // Тема из localStorage (по умолчанию dark).
@@ -1081,6 +1206,7 @@ window.addEventListener("DOMContentLoaded", async () => {
     applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
   };
 
+  initResizers();
   await syncConfigFromHost();
   loadFileTree();
   pollGoal(true);
@@ -1179,11 +1305,62 @@ window.addEventListener("DOMContentLoaded", async () => {
   };
   document.getElementById("btn-context-load").onclick = loadContextToChat;
   document.getElementById("btn-send").onclick = sendChat;
+  document.getElementById("btn-chat-stop").onclick = cancelChat;
   document.getElementById("chat-clear").onclick = clearChat;
-  document.getElementById("chat-input").addEventListener("keydown", e => {
+  const chatInputEl = document.getElementById("chat-input");
+  const autoGrowInput = () => {
+    const manualH = parseInt(localStorage.getItem('repodesk-input-h') || '0', 10);
+    chatInputEl.style.height = 'auto';
+    const maxH = Math.round(window.innerHeight * 0.7);
+    const contentH = chatInputEl.scrollHeight;
+    const target = Math.min(Math.max(contentH, manualH || 0), maxH);
+    chatInputEl.style.height = Math.max(22, target) + 'px';
+  };
+  chatInputEl.addEventListener('input', autoGrowInput);
+  window.addEventListener('resize', autoGrowInput);
+  // Восстанавливаем сохранённую вручную высоту поля.
+  try {
+    const savedH = parseInt(localStorage.getItem('repodesk-input-h') || '0', 10);
+    if (savedH > 0) chatInputEl.style.height = Math.min(savedH, Math.round(window.innerHeight * 0.7)) + 'px';
+  } catch (_) {}
+  autoGrowInput();
+
+  // Ручка сверху панели ввода: тянем вверх — растём, вниз — сжимаемся.
+  const inputArea = document.querySelector('.chat-input-area');
+  if (inputArea) {
+    let dragging = false, startY = 0, startH = 0;
+    const onMove = (e) => {
+      if (!dragging) return;
+      const dy = startY - (e.clientY ?? e.touches?.[0]?.clientY ?? 0);
+      const maxH = Math.round(window.innerHeight * 0.7);
+      const newH = Math.max(22, Math.min(startH + dy, maxH));
+      chatInputEl.style.height = newH + 'px';
+      try { localStorage.setItem('repodesk-input-h', String(newH)); } catch (_) {}
+    };
+    const onUp = () => {
+      if (!dragging) return;
+      dragging = false;
+      inputArea.classList.remove('resizing');
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    inputArea.addEventListener('mousedown', (e) => {
+      // Реагируем только на верхнюю ручку (первые 8px по вертикали).
+      const rect = inputArea.getBoundingClientRect();
+      if (e.clientY - rect.top > 10) return;
+      e.preventDefault();
+      dragging = true;
+      startY = e.clientY;
+      startH = chatInputEl.offsetHeight;
+      inputArea.classList.add('resizing');
+      window.addEventListener('mousemove', onMove);
+      window.addEventListener('mouseup', onUp);
+    });
+  }
+  chatInputEl.addEventListener("keydown", e => {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      sendChat();
+      sendChat().then(() => { chatInputEl.style.height = 'auto'; });
     }
   });
 

@@ -66,17 +66,26 @@ GOAL_PROMPT = """
 
 
 class GoalManager:
-    def __init__(self, get_base, runner):
+    def __init__(self, get_base, runner, on_cancel=None):
         self.get_base = get_base
         self.runner = runner
+        self.on_cancel = on_cancel
         self.lock = threading.RLock()
         self.state = None
         self.folder = None
         self.thread = None
         self.control = None
+        # Событие отмены: его слушает сетевой стрим к LLM и цикл llm_call.
+        # Устанавливается при pause/stop, чтобы прервать текущий запрос,
+        # а не ждать, пока модель договорит.
+        self.cancel_event = threading.Event()
 
     def busy(self):
         return self.thread is not None and self.thread.is_alive()
+
+    def should_stop(self):
+        """True, если запрошена пауза/стоп или сменился статус."""
+        return self.cancel_event.is_set() or self.control is not None
 
     def _load(self):
         folder = os.path.realpath(self.get_base())
@@ -124,7 +133,8 @@ class GoalManager:
             raise ValueError('Временный файл состояния не должен быть ссылкой')
         with open(temporary, 'w', encoding='utf-8') as f:
             json.dump(self.state, f, ensure_ascii=False, indent=2)
-        os.replace(temporary, path)
+        from prodmode import safe_replace
+        safe_replace(temporary, path)
 
     def snapshot(self):
         with self.lock:
@@ -196,6 +206,7 @@ class GoalManager:
 
     def _launch(self):
         self.control = None
+        self.cancel_event.clear()
         self.state['status'] = 'running'
         self.state['phase'] = 'GigaChat думает…'
         try:
@@ -215,8 +226,16 @@ class GoalManager:
                 raise ValueError('Нет цели')
             if self.busy():
                 self.control = action
+                self.cancel_event.set()
                 self.state['status'] = 'pausing' if action == 'pause' else 'stopping'
-                self.state['phase'] = 'Ожидание завершения текущего запроса или команды'
+                self.state['phase'] = 'Останавливаю текущий запрос…'
+                # Будим сетевой стрим, если он ждёт чанк: llm_call закроет
+                # активный HTTP-ответ через cancel_event.
+                if self.on_cancel:
+                    try:
+                        self.on_cancel()
+                    except Exception:
+                        pass
             elif self.state['status'] != 'completed':
                 self.state['status'] = 'paused' if action == 'pause' else 'stopped'
             self._save()
@@ -361,8 +380,13 @@ class GoalManager:
                     self.state['phase'] = 'Цикл завершен без подтверждения выполнения цели'
         except Exception as exc:
             with self.lock:
-                self.state['status'] = 'failed'
-                self.state['phase'] = str(exc)[:1000]
+                # _Cancelled из bridge: пользователь нажал паузу/стоп.
+                if type(exc).__name__ == '_Cancelled' or self.control:
+                    self.state['status'] = 'paused' if self.control == 'pause' else 'stopped'
+                    self.state['phase'] = 'На паузе' if self.control == 'pause' else 'Остановлено'
+                else:
+                    self.state['status'] = 'failed'
+                    self.state['phase'] = str(exc)[:1000]
         finally:
             with self.lock:
                 self.state['elapsed_seconds'] = round(self.elapsed(), 1)

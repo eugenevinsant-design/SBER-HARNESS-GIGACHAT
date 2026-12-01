@@ -120,7 +120,19 @@ html, body {
 .panel + .panel { border-left: 1px solid var(--border); }
 
 /* ===== Проводник ===== */
-.sidebar { width: 260px; flex-shrink: 0; transition: width var(--transition); }
+.sidebar { width: var(--sidebar-w, 260px); flex-shrink: 0; transition: width var(--transition); min-width: 0; }
+
+/* Drag-разделители между панелями */
+.resizer {
+  width: 5px; flex-shrink: 0; cursor: col-resize;
+  background: transparent; position: relative; z-index: 10;
+  transition: background var(--transition);
+}
+.resizer:hover, .resizer.active { background: var(--sber-green-soft); }
+.resizer::after {
+  content: ''; position: absolute; top: 0; bottom: 0; left: 2px; width: 1px;
+  background: var(--border);
+}
 .sidebar.collapsed { width: 0; border-right: none; overflow: hidden; }
 .sidebar.collapsed .sidebar-header { display: none; }
 .sidebar-title { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .6px; color: var(--text-secondary); margin-left: 4px; }
@@ -202,7 +214,7 @@ html, body {
 .btn:disabled { opacity: .45; cursor: not-allowed; }
 
 /* ===== Чат ===== */
-.chat-panel { width: 400px; flex-shrink: 0; transition: width var(--transition); }
+.chat-panel { width: var(--chat-w, 400px); flex-shrink: 0; transition: width var(--transition); min-width: 0; }
 .chat-panel.collapsed { width: 44px; }
 .chat-panel.collapsed .chat-header > *:not(#btn-collapse-chat) { display: none; }
 .chat-panel.collapsed .goal-controls,
@@ -326,7 +338,19 @@ html, body {
   padding: 12px 14px;
   border-top: 1px solid var(--border);
   background: var(--bg-panel);
+  position: relative;
 }
+/* Ручка для растягивания панели ввода вверх */
+.chat-input-area::before {
+  content: '';
+  position: absolute; top: 0; left: 50%; transform: translateX(-50%);
+  width: 48px; height: 4px; margin-top: 2px;
+  border-radius: 2px;
+  background: var(--border-strong);
+  cursor: ns-resize;
+  opacity: .6;
+}
+.chat-input-area.resizing::before { opacity: 1; background: var(--sber-green); }
 .chat-input-wrap {
   display: flex; align-items: flex-end; gap: 8px;
   background: var(--bg-elevated);
@@ -339,8 +363,10 @@ html, body {
 .chat-input-wrap textarea {
   flex: 1; resize: none; border: none; background: transparent;
   color: var(--text-primary); font: inherit;
-  max-height: 160px; min-height: 22px;
+  max-height: 70vh; min-height: 22px;
   outline: none;
+  overflow-y: auto;
+  line-height: 1.5;
 }
 .chat-input-wrap .btn-send {
   width: 34px; height: 34px; padding: 0;
@@ -350,10 +376,55 @@ html, body {
   flex-shrink: 0;
 }
 .chat-input-wrap .btn-send:hover { background: var(--sber-green-hover); }
+.chat-input-wrap .btn-stop {
+  width: 34px; height: 34px; padding: 0;
+  border-radius: 50%;
+  display: grid; place-items: center;
+  background: #E81123; color: #fff;
+  border: none; cursor: pointer;
+  flex-shrink: 0;
+}
+.chat-input-wrap .btn-stop:hover { background: #C50F1F; }
 .chat-actions { display: flex; align-items: center; gap: 10px; margin-top: 8px; font-size: 12px; color: var(--text-secondary); }
 .chat-actions .spacer { flex: 1; }
 .chat-actions label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
 .chat-actions input[type=checkbox] { accent-color: var(--sber-green); }
+
+/* ===== Панель уточняющих вопросов (Google Forms style) ===== */
+.questions-panel {
+  padding: 12px 14px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-panel-2);
+  max-height: 45vh;
+  overflow-y: auto;
+}
+.questions-title { font-weight: 600; font-size: 13px; margin-bottom: 10px; color: var(--sber-green); }
+.question-card {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+.question-label { font-size: 12.5px; font-weight: 500; margin-bottom: 8px; }
+.question-why { font-size: 11px; color: var(--text-muted); font-weight: 400; margin-top: 3px; }
+.question-options { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+.question-option {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 12.5px; cursor: pointer;
+  padding: 4px 6px; border-radius: var(--radius-sm);
+  transition: background var(--transition);
+}
+.question-option:hover { background: var(--bg-hover); }
+.question-option input[type=radio] { accent-color: var(--sber-green); }
+.question-custom {
+  width: 100%;
+  background: var(--bg-elevated); color: var(--text-primary);
+  border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
+  padding: 5px 8px; font: inherit; font-size: 12px;
+}
+.question-custom:focus { outline: none; border-color: var(--sber-green); }
 
 /* ===== Панель цели ===== */
 .goal-controls { padding: 10px 14px; border-bottom: 1px solid var(--border); font-size: 12px; }
@@ -460,6 +531,24 @@ body[data-view="chat"] #btn-collapse-chat { display: none; }
 @keyframes toolPulse {
   0%, 100% { opacity: .35; transform: scale(.8); }
   50%      { opacity: 1;   transform: scale(1.15); }
+}
+.bubble.tool-call.running { border-left-color: var(--sber-green); }
+.bubble.tool-call.ok { border-left-color: #2ecc71; }
+.bubble.tool-call.ok::after { content: none; }
+.bubble.tool-call.err { border-left-color: #E81123; }
+.bubble.tool-call.err::after { content: none; }
+.tool-state {
+  font-size: 11px; margin-left: 6px; opacity: .75; white-space: nowrap;
+}
+.bubble.tool-call.running .tool-state { color: var(--sber-green); }
+.bubble.tool-call.ok .tool-state { color: #2ecc71; }
+.bubble.tool-call.err .tool-state { color: #E81123; }
+.tool-preview {
+  margin-top: 6px; padding: 6px 8px;
+  font-family: 'JetBrains Mono', Consolas, monospace;
+  font-size: 11px; line-height: 1.4; white-space: pre-wrap;
+  background: rgba(232,17,35,.08); border-radius: 6px;
+  color: var(--text-secondary); max-height: 120px; overflow: auto;
 }
 
 /* Кнопка «Продолжай» — мягкий hover */

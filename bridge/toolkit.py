@@ -861,7 +861,8 @@ def _save_requests(base_dir, data):
     tmp = path + '.tmp'
     with open(tmp, 'w', encoding='utf-8') as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    from prodmode import safe_replace
+    safe_replace(tmp, path)
 
 
 def _run_install(base_dir, ecosystem, packages, timeout=600):
